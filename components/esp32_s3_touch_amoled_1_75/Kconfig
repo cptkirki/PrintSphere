@@ -1,3 +1,4 @@
+# Modified by PrintSphere for the AMOLED display configuration.
 menu "Board Support Package"
 
     config BSP_ERROR_CHECK

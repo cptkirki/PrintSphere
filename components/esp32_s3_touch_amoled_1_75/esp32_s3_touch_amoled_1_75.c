@@ -1,3 +1,4 @@
+// Modified by PrintSphere for panel rotation, synchronized transfers and DMA staging.
 #include <stdio.h>
 #include <inttypes.h>
 #include <stdlib.h>
@@ -40,6 +41,10 @@ static esp_lcd_touch_handle_t tp = NULL;
 static esp_lcd_panel_handle_t panel_handle = NULL; // LCD panel handle
 static esp_lcd_panel_handle_t adapter_panel_handle = NULL; // Rotation-aware panel handle for LVGL
 static esp_lcd_panel_io_handle_t io_handle = NULL;
+#if defined(PRINTSPHERE_AMOLED_ASYNC_TE)
+static lv_display_t *te_display;
+extern esp_err_t printsphere_wait_te_idle(lv_display_t *disp, int32_t timeout_ms);
+#endif
 uint8_t brightness;
 static i2s_chan_handle_t i2s_tx_chan = NULL;
 static i2s_chan_handle_t i2s_rx_chan = NULL;
@@ -205,7 +210,9 @@ static esp_err_t bsp_rotation_panel_draw_bitmap(esp_lcd_panel_t *panel, int x_st
 
     if (ctx->rotation != BSP_DISPLAY_ROTATE_90 && ctx->rotation != BSP_DISPLAY_ROTATE_270)
     {
-        if (color_data && esp_ptr_external_ram(color_data))
+        // TE completion can time out. Even internal draw buffers must be copied
+        // and DMA-drained before the adapter may signal flush_ready.
+        if (color_data && (ctx->te_sync_mode || esp_ptr_external_ram(color_data)))
         {
             return bsp_rotation_panel_draw_staged(ctx, x_start, y_start, x_end, y_end,
                                                  (const uint16_t *)color_data);
@@ -387,10 +394,6 @@ esp_err_t bsp_spiffs_mount(void)
     if (ret_val != ESP_OK)
     {
         ESP_LOGE(TAG, "Failed to get SPIFFS partition information (%s)", esp_err_to_name(ret_val));
-    }
-    else
-    {
-        ESP_LOGI(TAG, "Partition size: total: %d, used: %d", total, used);
     }
 
     return ret_val;
@@ -592,6 +595,22 @@ esp_codec_dev_handle_t bsp_audio_codec_microphone_init(void)
 #define LVGL_BUFFER_HEIGHT_PSRAM (24)
 #define LVGL_BUFFER_HEIGHT_INTERNAL (12)
 
+// Lock out new submissions first. The async TE worker can still own the
+// panel after LVGL has returned from flush, so wait for its DMA drain too.
+static esp_err_t lock_panel_command(void)
+{
+    esp_err_t ret = bsp_display_lock(250);
+#if defined(PRINTSPHERE_AMOLED_ASYNC_TE)
+    if (ret == ESP_OK) {
+        // Allow several TE periods for the first frame and its DMA drain.
+        // If the worker still owns the panel, fail without sending a command.
+        ret = te_display ? printsphere_wait_te_idle(te_display, 600) : ESP_ERR_INVALID_STATE;
+        if (ret != ESP_OK) bsp_display_unlock();
+    }
+#endif
+    return ret;
+}
+
 esp_err_t bsp_display_brightness_init(void)
 {
     return bsp_display_brightness_set(100);
@@ -611,11 +630,11 @@ esp_err_t bsp_display_brightness_set(int brightness_percent)
         return ESP_ERR_INVALID_ARG;
     }
 
-    // SPI panel IO is not thread-safe for the same device. Serialize command
-    // writes with LVGL's whole flush, including every DMA staging chunk.
-    // This mutex is recursive, so calls from an LVGL callback are safe too.
-    esp_err_t ret = bsp_display_lock(250);
-    if (ret != ESP_OK) return ret;
+    esp_err_t ret = lock_panel_command();
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Brightness command pending, panel busy (%s)", esp_err_to_name(ret));
+        return ret;
+    }
 
     uint32_t lcd_cmd = 0x51;
     lcd_cmd &= 0xff;
@@ -641,13 +660,11 @@ int bsp_display_brightness_get(void)
 
 esp_err_t bsp_display_backlight_off(void)
 {
-    ESP_LOGI(TAG, "Backlight off");
     return bsp_display_brightness_set(0);
 }
 
 esp_err_t bsp_display_backlight_on(void)
 {
-    ESP_LOGI(TAG, "Backlight on");
     return bsp_display_brightness_set(100);
 }
 #if LVGL_VERSION_MAJOR >= 9
@@ -689,13 +706,15 @@ esp_err_t bsp_display_new(const bsp_display_config_t *config, esp_lcd_panel_hand
     esp_err_t ret = ESP_OK;
     assert(config != NULL && config->max_transfer_sz > 0);
 
-    ESP_LOGI(TAG, "Initialize SPI bus");
-    const spi_bus_config_t buscfg = CO5300_PANEL_BUS_QSPI_CONFIG(BSP_LCD_PCLK,
+    spi_bus_config_t buscfg = CO5300_PANEL_BUS_QSPI_CONFIG(BSP_LCD_PCLK,
                                                                  BSP_LCD_DATA0,
                                                                  BSP_LCD_DATA1,
                                                                  BSP_LCD_DATA2,
                                                                  BSP_LCD_DATA3,
                                                                  config->max_transfer_sz);
+#if defined(PRINTSPHERE_AMOLED_SPI_CORE)
+    buscfg.isr_cpu_id = ESP_INTR_CPU_AFFINITY_0 + PRINTSPHERE_AMOLED_SPI_CORE;
+#endif
     ESP_ERROR_CHECK(spi_bus_initialize(BSP_LCD_SPI_NUM, &buscfg, SPI_DMA_CH_AUTO));
 
     esp_lcd_panel_io_spi_config_t io_config = CO5300_PANEL_IO_QSPI_CONFIG(BSP_LCD_CS, NULL, NULL);
@@ -781,7 +800,6 @@ static lv_display_t *bsp_display_lcd_init(const bsp_display_cfg_t *cfg)
     assert(cfg != NULL);
     const size_t psram_total = heap_caps_get_total_size(MALLOC_CAP_SPIRAM);
     const bool psram_available = psram_total > 0;
-    const esp_lv_adapter_tear_avoid_mode_t requested_tear_mode = cfg->tear_avoid_mode;
     esp_lv_adapter_tear_avoid_mode_t tear_mode = cfg->tear_avoid_mode;
     if (tear_mode != ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE &&
         tear_mode != ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC) {
@@ -792,6 +810,16 @@ static lv_display_t *bsp_display_lcd_init(const bsp_display_cfg_t *cfg)
 
     const bool use_te_sync = (tear_mode == ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC);
     const bool use_psram = psram_available;
+#if defined(PRINTSPHERE_AMOLED_ASYNC_TE)
+    if (!use_psram || !use_te_sync) {
+        ESP_LOGE(TAG, "Async TE requires PSRAM and TE_SYNC");
+        return NULL;
+    }
+    const esp_lv_adapter_te_pipeline_t pipeline = ESP_LV_ADAPTER_TE_PIPELINE_ASYNC_FULL;
+#else
+    const esp_lv_adapter_te_pipeline_t pipeline = ESP_LV_ADAPTER_TE_PIPELINE_SYNC_FULL;
+#endif
+    const bool double_buffer = use_psram && (!use_te_sync || pipeline == ESP_LV_ADAPTER_TE_PIPELINE_ASYNC_FULL);
 
     const uint32_t buffer_height = use_psram ? LVGL_BUFFER_HEIGHT_PSRAM : LVGL_BUFFER_HEIGHT_INTERNAL;
     const size_t max_transfer_sz = BSP_LCD_H_RES * buffer_height * BSP_LCD_BITS_PER_PIXEL / 8;
@@ -803,19 +831,6 @@ static lv_display_t *bsp_display_lcd_init(const bsp_display_cfg_t *cfg)
     adapter_panel_handle = bsp_rotation_panel_wrap(panel_handle);
     rotation_panel.te_sync_mode = use_te_sync;
 
-    ESP_LOGI(TAG, "LVGL display buffers: psram=%s lvgl_psram=%s height=%" PRIu32 " max_transfer=%u qspi=%uMHz queue_depth=%d tear_mode=%d requested_tear_mode=%d double_buffer=%s dma_stage_rows=%d",
-             psram_available ? "yes" : "no",
-             use_psram ? "yes" : "no",
-             buffer_height,
-             (unsigned int)max_transfer_sz,
-             (unsigned int)(BSP_LCD_QSPI_PCLK_HZ / 1000000),
-             CONFIG_BSP_LCD_TRANS_QUEUE_DEPTH,
-             tear_mode,
-             requested_tear_mode,
-             (use_psram && !use_te_sync) ? "yes" : "no",
-             BSP_LCD_DMA_STAGING_ROWS);
-
-    ESP_LOGD(TAG, "Add LCD screen");
     esp_lv_adapter_display_config_t disp_cfg = {
         .panel = adapter_panel_handle,
         .panel_io = io_handle,
@@ -827,7 +842,7 @@ static lv_display_t *bsp_display_lcd_init(const bsp_display_cfg_t *cfg)
             .buffer_height = buffer_height,
             .use_psram = use_psram,
             .enable_ppa_accel = false,
-            .require_double_buffer = use_psram && !use_te_sync,
+            .require_double_buffer = double_buffer,
         },
         .tear_avoid_mode = tear_mode,
         .te_sync = use_te_sync
@@ -840,13 +855,15 @@ static lv_display_t *bsp_display_lcd_init(const bsp_display_cfg_t *cfg)
                 .bits_per_pixel = BSP_LCD_BITS_PER_PIXEL,
                 .intr_type = GPIO_INTR_DISABLE,
                 .refresh_window_percent = 0,
+                .pipeline = pipeline,
+                // This panel already splits and drains the transfer in two DMA slots.
+                .bounce_buffer_enabled = false,
+                .bounce_buffer_rows = 0,
             }
             : ESP_LV_ADAPTER_TE_SYNC_DISABLED(),
     };
 
-    if (use_psram) {
-        ESP_LOGI(TAG, "Using PSRAM LVGL draw buffers with internal SPI DMA staging");
-    } else {
+    if (!use_psram) {
         ESP_LOGW(TAG, "PSRAM not available, using single internal LVGL buffer");
     }
 
@@ -897,7 +914,6 @@ lv_display_t *bsp_display_start(void)
     return bsp_display_start_with_config(&cfg);
 }
 
-
 lv_display_t *bsp_display_start_with_config(bsp_display_cfg_t *cfg)
 {
     lv_display_t *disp;
@@ -906,6 +922,9 @@ lv_display_t *bsp_display_start_with_config(bsp_display_cfg_t *cfg)
     BSP_ERROR_CHECK_RETURN_NULL(esp_lv_adapter_init(&cfg->lv_adapter_cfg));
 
     BSP_NULL_CHECK(disp = bsp_display_lcd_init(cfg), NULL);
+#if defined(PRINTSPHERE_AMOLED_ASYNC_TE)
+    te_display = disp;
+#endif
 
     BSP_NULL_CHECK(disp_indev = bsp_display_indev_init(cfg, disp), NULL);
 
@@ -961,7 +980,7 @@ esp_err_t bsp_display_rotation_set(bsp_display_rotation_t rotation)
         return ESP_ERR_INVALID_ARG;
     }
 
-    esp_err_t ret = bsp_display_lock(250);
+    esp_err_t ret = lock_panel_command();
     if (ret != ESP_OK) return ret;
 
     // Re-apply the draw offset expected by the current panel orientation.
@@ -971,9 +990,6 @@ esp_err_t bsp_display_rotation_set(bsp_display_rotation_t rotation)
     lcd_cmd &= 0xff;
     lcd_cmd <<= 8;
     lcd_cmd |= 0x02 << 24;
-
-    ESP_LOGI(TAG, "Set display rotation: %d (MADCTL=0x%02X gap=%d,%d)",
-             rotation, madctl, x_gap, y_gap);
 
     ret = esp_lcd_panel_io_tx_param(io_handle, lcd_cmd, &madctl, 1);
     if (ret == ESP_OK) rotation_panel.rotation = rotation;

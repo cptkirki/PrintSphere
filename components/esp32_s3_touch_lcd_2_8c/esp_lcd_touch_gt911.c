@@ -1,3 +1,10 @@
+/*
+ * SPDX-FileCopyrightText: 2015-2022 Espressif Systems (Shanghai) CO LTD
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Modified by PrintSphere for the Waveshare LCD 2.8C reset and touch handling.
+ * The Apache 2.0 license is included in ../esp32_s3_touch_amoled_1_75/LICENSE.
+ */
 #include "esp_lcd_touch.h"
 
 #include <string.h>
@@ -15,8 +22,6 @@
 static const char *TAG = "gt911";
 
 #define ESP_LCD_TOUCH_GT911_READ_XY_REG (0x814E)
-#define ESP_LCD_TOUCH_GT911_CONFIG_REG (0x8047)
-#define ESP_LCD_TOUCH_GT911_PRODUCT_ID_REG (0x8140)
 #define BSP_TOUCH_RESET_MASK IO_EXPANDER_PIN_NUM_1
 
 static esp_err_t gt911_read_data(esp_lcd_touch_handle_t tp);
@@ -57,14 +62,6 @@ static esp_err_t gt911_reset(esp_lcd_touch_handle_t tp) {
     return ESP_OK;
 }
 
-static void gt911_log_config(esp_lcd_touch_handle_t tp) {
-    uint8_t buf[4] = {};
-    if (gt911_i2c_read(tp, ESP_LCD_TOUCH_GT911_PRODUCT_ID_REG, &buf[0], 3) == ESP_OK &&
-        gt911_i2c_read(tp, ESP_LCD_TOUCH_GT911_CONFIG_REG, &buf[3], 1) == ESP_OK) {
-        ESP_LOGI(TAG, "GT911 id=%02x%02x%02x cfg=%u", buf[0], buf[1], buf[2], buf[3]);
-    }
-}
-
 esp_err_t esp_lcd_touch_new_i2c_gt911(const esp_lcd_panel_io_handle_t io,
                                       const esp_lcd_touch_config_t *config,
                                       esp_lcd_touch_handle_t *out_touch) {
@@ -96,7 +93,6 @@ esp_err_t esp_lcd_touch_new_i2c_gt911(const esp_lcd_panel_io_handle_t io,
     }
 
     ESP_GOTO_ON_ERROR(gt911_reset(touch), err, TAG, "reset failed");
-    gt911_log_config(touch);
 
     *out_touch = touch;
     return ESP_OK;

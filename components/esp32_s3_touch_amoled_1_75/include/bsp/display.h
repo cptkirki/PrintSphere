@@ -1,3 +1,4 @@
+// Modified by PrintSphere to expose the panel TE signal.
 
 
 #pragma once

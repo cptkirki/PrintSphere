@@ -32,9 +32,6 @@
 #include "printsphere/debug_log_buffer.hpp"
 #include "printsphere/time_sync.hpp"
 #include "printsphere/ui.hpp"
-#if defined(PRINTSPHERE_AMOLED_SPI_TRACE)
-#include "bsp/amoled_spi_trace.h"
-#endif
 
 namespace printsphere {
 
@@ -3174,19 +3171,6 @@ esp_err_t SetupPortal::handle_health(httpd_req_t* request) {
   body += ui.display_output_phase();
   const auto output_since = ui.display_output_since_us();
   body += "\",\"display_output_age_ms\":" + std::to_string(output_since > 0 ? std::max<int64_t>(0, current_us - output_since) / 1000 : 0);
-#if defined(PRINTSPHERE_AMOLED_SPI_TRACE)
-  const auto spi = bsp_amoled_spi_trace_snapshot();
-  body += ",\"amoled_spi\":{\"command\":\"";
-  body += spi.command;
-  body += "\",\"call\":\"";
-  body += spi.call;
-  body += "\",\"age_ms\":" + std::to_string(spi.age_ms);
-  body += ",\"color_submits\":" + std::to_string(spi.color_submits);
-  body += ",\"drains\":" + std::to_string(spi.drains);
-  body += ",\"failures\":" + std::to_string(spi.failures);
-  body += ",\"core_pinned\":";
-  body += spi.core_pinned ? "true}" : "false}";
-#endif
   body += ",\"power_mode\":" + std::to_string(static_cast<int>(ui.screen_power_mode()));
   body += ",\"scrolling\":";
   body += ui.is_page_transition_active() ? "true" : "false";

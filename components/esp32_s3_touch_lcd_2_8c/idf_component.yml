@@ -1,6 +1,6 @@
 dependencies:
   idf:
-    version: 5.5.4
+    version: 5.5.5
   espressif/esp_io_expander_tca9554:
     version: 2.0.3
     public: true
@@ -8,7 +8,7 @@ dependencies:
     version: 1.2.1
     public: true
   espressif/esp_lvgl_adapter:
-    version: 0.6.0
+    version: "0.8.0~1"
     public: true
   espressif/esp_codec_dev:
     version: 1.5.10
