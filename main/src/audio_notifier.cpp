@@ -127,25 +127,21 @@ std::atomic<bool>* g_event_enabled_ptr = nullptr;
 std::mutex* g_pcm_mutex_ptr = nullptr;
 std::vector<int16_t>* g_custom_pcm_ptr = nullptr;
 
-void render_square_tone(uint16_t freq_hz, uint16_t duration_ms, int volume_pct,
-                        std::vector<int16_t>& buffer) {
+void write_square_tone(uint16_t freq_hz, uint16_t duration_ms, int volume_pct) {
+  // Only the audio worker writes this block. Keep phase and envelope continuous
+  // across writes without reserving a whole note on the heap or task stack.
+  constexpr int kBlockSamples = 128;
+  static int16_t block[kBlockSamples];
+  int used = 0;
   const int total_samples = std::max(1, kSampleRate * duration_ms / 1000);
-  buffer.resize(static_cast<size_t>(total_samples));
-  if (freq_hz == 0 || volume_pct <= 0) {
-    std::fill(buffer.begin(), buffer.end(), int16_t{0});
-    return;
-  }
   // Cap to safe headroom. The ES8311 + on-board PA gets unpleasantly loud at
   // full scale, and square waves clip the smoothing filter even harder than
   // sine, so we never exceed ~50 % of int16 range.
   const int volume = std::clamp(volume_pct, 0, 100);
   const float amplitude = 0.50f * static_cast<float>(volume) / 100.0f;
-  const int16_t peak = static_cast<int16_t>(amplitude * 32767.0f);
   const int half_period_samples = kSampleRate / (2 * std::max<int>(1, freq_hz));
-  if (half_period_samples <= 0) {
-    std::fill(buffer.begin(), buffer.end(), int16_t{0});
-    return;
-  }
+  const int16_t peak = freq_hz && half_period_samples > 0
+                           ? static_cast<int16_t>(amplitude * 32767.0f) : 0;
 
   bool high = true;
   int phase = 0;
@@ -162,7 +158,11 @@ void render_square_tone(uint16_t freq_hz, uint16_t duration_ms, int volume_pct,
       value = static_cast<int16_t>(static_cast<int32_t>(value) * remaining /
                                     kAttackReleaseSamples);
     }
-    buffer[i] = value;
+    block[used++] = value;
+    if (used == kBlockSamples || i + 1 == total_samples) {
+      if (esp_codec_dev_write(g_codec, block, used * sizeof(int16_t)) != ESP_OK) return;
+      used = 0;
+    }
 
     if (++phase >= half_period_samples) {
       phase = 0;
@@ -186,9 +186,6 @@ bool custom_pcm_is_playable(const std::vector<int16_t>& samples) {
 }
 
 void worker_task(void*) {
-  std::vector<int16_t> render_buffer;
-  render_buffer.reserve(kSampleRate / 2);  // up to 0.5 s notes
-
   uint8_t queue_item;
   while (true) {
     if (xQueueReceive(g_queue, &queue_item, portMAX_DELAY) != pdTRUE) {
@@ -251,7 +248,7 @@ void worker_task(void*) {
 
     if (custom_pcm_is_playable(custom_pcm)) {
       // Play the user-supplied PCM blob, scaled by the current volume setting.
-      // Apply the same 50 % headroom cap used by render_square_tone so the
+      // Apply the same 50 % headroom cap used by write_square_tone so the
       // on-board PA isn't overdriven by a hot WAV file at max volume.
       const float scale = 0.50f * static_cast<float>(std::clamp(volume, 0, 100)) / 100.0f;
       for (int16_t& s : custom_pcm) {
@@ -267,12 +264,8 @@ void worker_task(void*) {
       const Melody melody = melody_for(event);
       for (uint8_t i = 0; i < melody.count; ++i) {
         const Note& note = melody.notes[i];
-        render_square_tone(note.frequency_hz, note.duration_ms, volume, render_buffer);
-        const int bytes = static_cast<int>(render_buffer.size() * sizeof(int16_t));
-        if (bytes > 0) {
-          esp_codec_dev_write(g_codec, render_buffer.data(), bytes);
-          did_write = true;
-        }
+        write_square_tone(note.frequency_hz, note.duration_ms, volume);
+        did_write = true;
       }
     }
 

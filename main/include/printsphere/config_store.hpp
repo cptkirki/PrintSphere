@@ -76,12 +76,15 @@ struct PrinterProfile {
   // local overrides remain authoritative, including after a reboot.
   bool host_from_cloud = false;
   bool access_code_from_cloud = false;
-  bool has_local_config() const { return !host.empty() && !access_code.empty(); }
+  bool lan_disabled = false;
+  bool has_local_config() const { return !lan_disabled && !host.empty() && !access_code.empty(); }
   PrinterConnection to_connection() const {
     PrinterConnection c;
-    c.host = host;
     c.serial = serial;
-    c.access_code = access_code;
+    if (!lan_disabled) {
+      c.host = host;
+      c.access_code = access_code;
+    }
     return c;
   }
 };
@@ -153,8 +156,11 @@ class ConfigStore {
   esp_err_t save_audio_enabled(bool enabled) const;
   esp_err_t save_audio_volume_percent(int volume) const;
   esp_err_t save_timezone_iana(const std::string& iana_name) const;
-  std::vector<PrinterProfile> load_printer_profiles() const;
-  esp_err_t save_printer_profile(const PrinterProfile& profile) const;
+  std::vector<PrinterProfile> load_printer_profiles(uint8_t* active_index = nullptr) const;
+  // A serial is stable across concurrent discovery and profile compaction.
+  esp_err_t save_printer_profile(const PrinterProfile& edits, bool activate = false,
+                                 uint8_t* result_index = nullptr) const;
+  esp_err_t set_lan_discovery(uint8_t index, bool enabled) const;
   esp_err_t sync_cloud_printer_profiles(const std::vector<PrinterProfile>& discovered,
                                         const BambuCloudCredentials& owner) const;
   esp_err_t delete_printer_profile(uint8_t index) const;
@@ -168,10 +174,10 @@ class ConfigStore {
 
   // Per-event sound settings (event_index matches AudioNotifier::Event order).
   // Default enable: first 5 events on (Print Started/Finished/Error/HMS/Paused);
-  // Filament Change (5), Reconnect (6), Click (7) default off.
+  // Filament Change (5) and Reconnect (6) default off, Click (7) on.
   bool load_audio_event_enabled(uint8_t event_index) const;
   esp_err_t save_audio_event_enabled(uint8_t event_index, bool enabled) const;
-  // Raw PCM bytes (16 kHz 16-bit mono int16_t samples). Stored on SPIFFS.
+  // Raw PCM bytes (16 kHz 16-bit mono int16_t samples). Stored on LittleFS.
   bool has_audio_event_pcm(uint8_t event_index) const;
   std::vector<uint8_t> load_audio_event_pcm(uint8_t event_index) const;
   esp_err_t save_audio_event_pcm(uint8_t event_index, const uint8_t* data, size_t len) const;
@@ -185,10 +191,15 @@ class ConfigStore {
   mutable int cached_source_mode_=-1;
   esp_err_t save_string(const char* key, const std::string& value) const;
   std::string load_string(const char* key) const;
-  void migrate_legacy_printer_profile();
-  esp_err_t save_profiles_record(const std::vector<PrinterProfile>& profiles, uint8_t active) const;
-
-
+  esp_err_t read_string(const char* key, std::string& value) const;
+  esp_err_t migrate_legacy_printer_profile();
+  struct ProfileSet {
+    std::vector<PrinterProfile> profiles;
+    std::vector<std::string> excluded_serials;
+    uint8_t active = 0;
+  };
+  esp_err_t load_profiles_record(ProfileSet& record) const;
+  esp_err_t save_profiles_record(const ProfileSet& record) const;
 };
 
 }  // namespace printsphere

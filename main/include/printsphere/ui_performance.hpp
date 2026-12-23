@@ -45,6 +45,8 @@ struct UiPerformanceSnapshot {
   UiTimingSummary flush_wait;
   UiTimingSummary widget_update;
   UiTimingSummary scroll_render_cycle;
+  UiTimingSummary drag_frame_interval;
+  UiTimingSummary snap_frame_interval;
 };
 enum class UiWorkPhase : uint8_t { kIdle, kWidgets, kRender, kFlush, kFlushWait, kPower };
 inline const char* ui_work_phase_name(UiWorkPhase phase) {

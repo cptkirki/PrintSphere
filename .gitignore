@@ -1,5 +1,8 @@
 /build/
 /build-*/
+/docs/audit/
+/components/esp32_s3_touch_amoled_1_75/
+/components/esp32_s3_touch_lcd_2_8c/
 managed_components/
 sdkconfig
 sdkconfig.old
@@ -10,6 +13,8 @@ tools/*
 !tools/patches/
 !tools/patches/*.ps1
 !tools/patches/*.py
+!tools/patches/*.patch
+!tools/patches/dependencies.*.lock
 !tools/package_initial_flash.py
 !tools/package_release.ps1
 !tools/test_host.py

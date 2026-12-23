@@ -1,4 +1,5 @@
 #pragma once
+#include "printsphere/camera_frame.hpp"
 #include "printsphere/connection_policy.hpp"
 
 #include <array>
@@ -104,6 +105,15 @@ struct AmsSnapshot {
   AmsTrayInfo external_spool{};  // vt_tray: external spool info
 };
 
+// Zero means the source has never reported this field for the current job.
+// In particular, a measured 0% is different from a missing progress field.
+struct MetricTimestamps {
+  uint64_t progress = 0;
+  uint64_t remaining = 0;
+  uint64_t current_layer = 0;
+  uint64_t total_layers = 0;
+};
+
 struct PrinterSnapshot {
   bool command_pending = false;
   std::string command_detail;
@@ -115,17 +125,18 @@ struct PrinterSnapshot {
   std::string raw_stage;
   std::string ui_status;
   std::string resolved_serial;
+  std::string job_id;
   std::string job_name;
+  MetricTimestamps metric_times{};
+  bool metrics_stale = false;
   std::string gcode_file;
   std::string preview_hint;
-  std::string preview_url;
+  bool has_preview_url = false;
   std::shared_ptr<std::vector<uint8_t>> preview_blob;
   std::string preview_title;
-  std::shared_ptr<std::vector<uint8_t>> camera_blob;
+  CameraFramePtr camera_blob;
   std::string camera_detail;
   std::string camera_rtsp_url;
-  uint16_t camera_width = 0;
-  uint16_t camera_height = 0;
   std::string cloud_detail;
   float progress_percent = 0.0f;
   bool progress_is_download_related = false;
@@ -141,9 +152,6 @@ struct PrinterSnapshot {
   bool chamber_light_supported = false;
   bool chamber_light_state_known = false;
   bool chamber_light_on = false;
-  // Pending print-control command (pause/resume/stop). Non-kNone for the brief
-  // window between issuing the command and the printer's next status report.
-  // The UI uses this to render a spinner / disabled state on the relevant button.
   uint32_t remaining_seconds = 0;
   uint16_t current_layer = 0;
   uint16_t total_layers = 0;
@@ -167,6 +175,7 @@ struct PrinterSnapshot {
   std::string setup_ap_password;
   std::string setup_ap_ip;
   uint8_t battery_percent = 0;
+  bool battery_percent_known = false;
   bool battery_present = false;
   bool charging = false;
   bool usb_present = false;

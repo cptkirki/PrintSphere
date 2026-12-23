@@ -3,6 +3,8 @@
 #include <atomic>
 
 #include "printsphere/audio_notifier.hpp"
+#include "printsphere/print_events.hpp"
+#include "printsphere/status_resolver.hpp"
 #include "printsphere/bambu_cloud_client.hpp"
 #include "printsphere/config_store.hpp"
 #include "printsphere/p1s_camera_client.hpp"
@@ -49,13 +51,8 @@ class Application {
   bool chamber_light_override_active_ = false;
   bool chamber_light_override_on_ = false;
   uint64_t chamber_light_override_until_ms_ = 0;
-  // Edge-detection state for AudioNotifier — captured from the previous
-  // PrinterSnapshot every loop iteration so we only beep on real transitions.
-  PrintLifecycleState audio_last_lifecycle_ = PrintLifecycleState::kUnknown;
-  bool audio_last_has_error_ = false;
-  int audio_last_print_error_code_ = 0;
-  size_t audio_last_hms_count_ = 0;
-  bool audio_state_primed_ = false;
+  StatusHistory status_history_{};
+  PrintEvents print_events_{};
 };
 
 }  // namespace printsphere

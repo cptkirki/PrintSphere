@@ -1,6 +1,5 @@
 #include "printsphere/utf8.hpp"
 #include "printsphere/status_resolver.hpp"
-#include "esp_timer.h"
 
 #include <algorithm>
 #include <cctype>
@@ -201,75 +200,35 @@ bool is_setup_stage(const std::string& stage) {
          contains_token(stage, "calibrating_cutter_model_offset");
 }
 
-bool is_specific_runtime_stage(const std::string& stage) {
-  return is_filament_stage(stage) || contains_token(stage, "model_download") ||
-         contains_token(stage, "download") || is_preheat_stage(stage) || is_clean_stage(stage) ||
-         is_level_stage(stage) || is_cooling_stage(stage, std::string{}) || is_setup_stage(stage);
-}
-
-bool local_runtime_substate_should_override(const PrinterSnapshot& target,
-                                            const PrinterSnapshot& local_snapshot) {
-  const std::string local_stage = effective_stage(local_snapshot);
-  const std::string target_stage = effective_stage(target);
-  const std::string local_status = effective_status(local_snapshot);
-  const std::string target_status = effective_status(target);
-
-  const bool local_specific_stage = is_specific_runtime_stage(local_stage);
-  const bool target_specific_stage = is_specific_runtime_stage(target_stage);
-  const bool local_prepare = is_prepare_status(local_status, local_stage);
-  const bool target_prepare = is_prepare_status(target_status, target_stage);
-  const bool local_paused = is_paused_status(local_status, local_stage);
-  const bool target_paused = is_paused_status(target_status, target_stage);
-
-  if (local_specific_stage && !target_specific_stage) {
-    return true;
-  }
-  if (local_prepare && !target_prepare) {
-    return true;
-  }
-  if (local_paused && !target_paused) {
-    return true;
-  }
-  return target_stage.empty() && !local_stage.empty();
-}
-
 constexpr uint64_t kLocalSourceFreshMs = 90ULL * 1000ULL;
-constexpr uint64_t kCloudSourceFreshMs = 5ULL * 60ULL * 1000ULL;
+constexpr uint64_t kCloudSourceFreshMs = 120ULL * 1000ULL;
+constexpr uint64_t kRetainMetricsMs = 5ULL * 60ULL * 1000ULL;
 constexpr uint64_t kCloudPreviewFreshMs = 30ULL * 60ULL * 1000ULL;
 
 bool is_recent_enough(uint64_t last_update_ms, uint64_t now_ms, uint64_t max_age_ms) {
-  if (last_update_ms == 0 || now_ms < last_update_ms) {
-    return false;
-  }
-  return (now_ms - last_update_ms) <= max_age_ms;
+  if (last_update_ms == 0) return false;
+  // A concurrent publication can be a tick newer than the reader's clock.
+  if (last_update_ms > now_ms) return last_update_ms - now_ms <= 1;
+  return now_ms - last_update_ms <= max_age_ms;
 }
 
-bool local_metrics_have_signal(const PrinterSnapshot& snapshot) {
-  return local_state_has_priority_signal(snapshot) || snapshot.progress_percent > 0.0f ||
-         snapshot.remaining_seconds > 0U || snapshot.current_layer > 0U ||
-         snapshot.total_layers > 0U || !snapshot.job_name.empty();
+template <typename Source>
+bool has_metrics(const Source& source) {
+  const auto& times = source.metric_times;
+  return times.progress || times.remaining || times.current_layer || times.total_layers ||
+         source.progress_percent > 0 || source.remaining_seconds || source.current_layer || source.total_layers;
 }
-
-bool cloud_metrics_have_signal(const BambuCloudSnapshot& snapshot) {
-  return cloud_state_has_signal(snapshot) || snapshot.progress_percent > 0.0f ||
-         snapshot.remaining_seconds > 0U || snapshot.current_layer > 0U ||
-         snapshot.total_layers > 0U || !snapshot.preview_title.empty();
-}
-
 bool cloud_preview_available(const BambuCloudSnapshot& snapshot, uint64_t now_ms) {
   if (!is_recent_enough(snapshot.last_update_ms, now_ms, kCloudPreviewFreshMs)) {
     return false;
   }
-  return !snapshot.preview_url.empty() || snapshot.preview_blob != nullptr ||
+  return snapshot.has_preview_url || snapshot.preview_blob != nullptr ||
          !snapshot.preview_title.empty();
 }
 
-bool cloud_temperature_known(uint64_t last_update_ms, bool cloud_connected) {
-  const uint64_t current_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000);
-  return cloud_connected && last_update_ms != 0 && current_ms >= last_update_ms &&
-         current_ms - last_update_ms <= 300000;
+bool cloud_temperature_known(uint64_t last_update_ms, bool connected, uint64_t now_ms) {
+  return connected && is_recent_enough(last_update_ms, now_ms, 300000);
 }
-
 bool local_camera_available(const PrinterSnapshot& snapshot) {
   return snapshot.local_capabilities.camera_jpeg_socket;
 }
@@ -303,8 +262,7 @@ StatusSourceAdapter make_local_source_adapter(const PrinterSnapshot& snapshot, b
   StatusSourceAdapter adapter;
   adapter.source = FieldSource::kLocal;
   adapter.enabled = enabled;
-  adapter.fresh = enabled && snapshot.local_connected &&
-                  is_recent_enough(snapshot.local_last_update_ms, now_ms, kLocalSourceFreshMs);
+  adapter.fresh = enabled && local_status_fresh(snapshot, now_ms);
   adapter.status_supported = enabled && printer_model_supports_local_status(routing_model);
   adapter.metrics_supported = adapter.status_supported;
   adapter.temperatures_supported = adapter.status_supported;
@@ -312,7 +270,7 @@ StatusSourceAdapter make_local_source_adapter(const PrinterSnapshot& snapshot, b
   adapter.status_usable =
       adapter.status_supported && adapter.fresh && local_state_has_priority_signal(snapshot);
   adapter.metrics_usable =
-      adapter.metrics_supported && adapter.fresh && local_metrics_have_signal(snapshot);
+      adapter.metrics_supported && adapter.fresh && has_metrics(snapshot);
   adapter.temperatures_usable =
       adapter.temperatures_supported && adapter.fresh && snapshot.local_capabilities.temperatures;
   adapter.light_usable = adapter.status_supported && adapter.fresh &&
@@ -321,7 +279,7 @@ StatusSourceAdapter make_local_source_adapter(const PrinterSnapshot& snapshot, b
       adapter.error_supported && adapter.fresh &&
       (snapshot.print_error_code != 0 || !snapshot.hms_codes.empty() ||
        snapshot.hms_alert_count > 0 || snapshot.non_error_stop || snapshot.has_error);
-  adapter.ams_usable = adapter.fresh && (snapshot.ams != nullptr) && snapshot.ams->count > 0;
+  adapter.ams_usable = adapter.fresh && snapshot.ams != nullptr;
   return adapter;
 }
 
@@ -330,12 +288,12 @@ StatusSourceAdapter make_cloud_source_adapter(const BambuCloudSnapshot& snapshot
   StatusSourceAdapter adapter;
   adapter.source = FieldSource::kCloud;
   adapter.enabled = enabled;
-  adapter.fresh = enabled && snapshot.connected &&
-                  is_recent_enough(snapshot.last_update_ms, now_ms, kCloudSourceFreshMs);
+  const uint64_t core_ms = snapshot.live_data_last_update_ms ?
+      snapshot.live_data_last_update_ms : snapshot.last_update_ms;
+  adapter.fresh = enabled && snapshot.connected && is_recent_enough(core_ms, now_ms, kCloudSourceFreshMs);
   adapter.status_supported =
       enabled && (snapshot.capabilities.status || cloud_state_has_signal(snapshot));
-  adapter.metrics_supported =
-      enabled && (snapshot.capabilities.metrics || cloud_metrics_have_signal(snapshot));
+  adapter.metrics_supported = enabled && (snapshot.capabilities.metrics || has_metrics(snapshot));
   adapter.temperatures_supported = enabled && snapshot.capabilities.temperatures;
   adapter.error_supported =
       enabled && (snapshot.capabilities.hms || snapshot.capabilities.print_error ||
@@ -344,20 +302,20 @@ StatusSourceAdapter make_cloud_source_adapter(const BambuCloudSnapshot& snapshot
   adapter.status_usable =
       adapter.status_supported && adapter.fresh && cloud_state_has_signal(snapshot);
   adapter.metrics_usable =
-      adapter.metrics_supported && adapter.fresh && cloud_metrics_have_signal(snapshot);
+      adapter.metrics_supported && adapter.fresh && has_metrics(snapshot);
   adapter.temperatures_usable =
       adapter.temperatures_supported && adapter.fresh &&
-      (cloud_temperature_known(snapshot.nozzle_temp_last_update_ms, snapshot.connected) ||
-       cloud_temperature_known(snapshot.bed_temp_last_update_ms, snapshot.connected) ||
-       cloud_temperature_known(snapshot.chamber_temp_last_update_ms, snapshot.connected) ||
-       cloud_temperature_known(snapshot.secondary_nozzle_temp_last_update_ms, snapshot.connected));
+      (cloud_temperature_known(snapshot.nozzle_temp_last_update_ms, snapshot.connected, now_ms) ||
+       cloud_temperature_known(snapshot.bed_temp_last_update_ms, snapshot.connected, now_ms) ||
+       cloud_temperature_known(snapshot.chamber_temp_last_update_ms, snapshot.connected, now_ms) ||
+       cloud_temperature_known(snapshot.secondary_nozzle_temp_last_update_ms, snapshot.connected, now_ms));
   adapter.light_usable =
       adapter.fresh && snapshot.chamber_light_supported && snapshot.chamber_light_state_known;
   adapter.error_usable =
       adapter.error_supported && adapter.fresh &&
       (snapshot.print_error_code != 0 || !snapshot.hms_codes.empty() ||
        snapshot.hms_alert_count > 0 || snapshot.has_error || snapshot.non_error_stop);
-  adapter.ams_usable = adapter.fresh && (snapshot.ams != nullptr) && snapshot.ams->count > 0;
+  adapter.ams_usable = adapter.fresh && snapshot.ams != nullptr;
   return adapter;
 }
 
@@ -485,66 +443,102 @@ void apply_local_status_bundle(PrinterSnapshot& target, const PrinterSnapshot& l
   }
 }
 
-void apply_cloud_metrics_bundle(PrinterSnapshot& target, const BambuCloudSnapshot& cloud_snapshot) {
-  target.progress_percent = cloud_snapshot.progress_percent;
-  target.progress_is_download_related = cloud_snapshot.progress_is_download_related;
-  if (cloud_snapshot.remaining_seconds > 0U ||
-      cloud_snapshot.lifecycle == PrintLifecycleState::kFinished ||
-      cloud_snapshot.lifecycle == PrintLifecycleState::kIdle ||
-      cloud_snapshot.lifecycle == PrintLifecycleState::kError) {
-    target.remaining_seconds = cloud_snapshot.remaining_seconds;
-  }
-  if (cloud_snapshot.current_layer > 0U) {
-    target.current_layer = cloud_snapshot.current_layer;
-  }
-  if (cloud_snapshot.total_layers > 0U) {
-    target.total_layers = cloud_snapshot.total_layers;
-  }
-  if (cloud_snapshot.estimated_filament_weight_g > 0.0f) {
-    target.estimated_filament_weight_g = cloud_snapshot.estimated_filament_weight_g;
-  }
-  if (cloud_snapshot.estimated_filament_length_mm > 0.0f) {
-    target.estimated_filament_length_mm = cloud_snapshot.estimated_filament_length_mm;
-  }
-  if (target.job_name.empty() && !cloud_snapshot.preview_title.empty()) {
-    target.job_name = cloud_snapshot.preview_title;
-  }
+bool same_job(const std::string& id, const std::string& name, const std::string& other_id,
+              const std::string& other_name) {
+  if (!id.empty() && !other_id.empty()) return id == other_id;
+  return name.empty() || other_name.empty() || name == other_name;
 }
 
-void apply_local_metrics_bundle(PrinterSnapshot& target, const PrinterSnapshot& local_snapshot) {
-  target.progress_percent = local_snapshot.progress_percent;
-  target.progress_is_download_related = local_snapshot.progress_is_download_related;
-  if (local_snapshot.remaining_seconds > 0U ||
-      local_snapshot.lifecycle == PrintLifecycleState::kFinished ||
-      local_snapshot.lifecycle == PrintLifecycleState::kIdle ||
-      local_snapshot.lifecycle == PrintLifecycleState::kError) {
-    target.remaining_seconds = local_snapshot.remaining_seconds;
+void merge_metrics(PrinterSnapshot& target, const PrinterSnapshot& local, const BambuCloudSnapshot& cloud,
+                   bool use_local, bool use_cloud, bool prefer_cloud, uint64_t now_ms,
+                   StatusHistory* history) {
+  const bool from_cloud = target.status_source == FieldSource::kCloud;
+  if (target.status_source != FieldSource::kNone) {
+    target.job_id = from_cloud ? cloud.job_id : local.job_id;
+    target.job_name = from_cloud ? cloud.job_name : local.job_name;
   }
-  if (local_snapshot.current_layer > 0U) {
-    target.current_layer = local_snapshot.current_layer;
+  use_local = use_local && same_job(target.job_id, target.job_name, local.job_id, local.job_name);
+  use_cloud = use_cloud && same_job(target.job_id, target.job_name, cloud.job_id, cloud.job_name);
+  if (target.job_id.empty()) {
+    if (use_local) target.job_id = local.job_id;
+    if (target.job_id.empty() && use_cloud) target.job_id = cloud.job_id;
   }
-  if (local_snapshot.total_layers > 0U) {
-    target.total_layers = local_snapshot.total_layers;
+  if (target.job_name.empty()) {
+    if (use_local) target.job_name = local.job_name;
+    if (target.job_name.empty() && use_cloud) target.job_name = cloud.job_name;
   }
-  if (!local_snapshot.job_name.empty()) {
-    target.job_name = local_snapshot.job_name;
-  }
-  if (local_runtime_substate_should_override(target, local_snapshot)) {
-    if (!local_snapshot.raw_status.empty()) {
-      target.raw_status = local_snapshot.raw_status;
-    }
-    if (!local_snapshot.raw_stage.empty()) {
-      target.raw_stage = local_snapshot.raw_stage;
-    }
-    if (!local_snapshot.stage.empty()) {
-      target.stage = local_snapshot.stage;
-    }
-    if (!local_snapshot.detail.empty()) {
-      target.detail = local_snapshot.detail;
-    }
-  }
-}
 
+  // A recoverable fault can set lifecycle to error while the printer still
+  // reports PAUSE. Only a terminal job status invalidates its progress.
+  const auto job_status = target.raw_status.empty() ? target.lifecycle :
+      lifecycle_from_bambu_status(target.raw_status);
+  const bool ended = target.status_source != FieldSource::kNone &&
+      (job_status == PrintLifecycleState::kFinished || job_status == PrintLifecycleState::kIdle ||
+       job_status == PrintLifecycleState::kError || target.non_error_stop);
+  const bool download = is_download_stage(target.raw_stage, target.raw_status) ||
+      (from_cloud ? cloud.progress_is_download_related : local.progress_is_download_related);
+  if (history && (ended || download || target.resolved_serial.empty() ||
+      target.resolved_serial != history->serial ||
+      !same_job(target.job_id, target.job_name, history->job_id, history->job_name))) {
+    *history = {};
+  }
+  if (ended) {
+    if (job_status == PrintLifecycleState::kFinished) target.progress_percent = 100;
+    return;
+  }
+  if (download || target.resolved_serial.empty()) history = nullptr;
+  if (history) {
+    history->serial = target.resolved_serial;
+    if (!target.job_id.empty()) history->job_id = target.job_id;
+    if (!target.job_name.empty()) history->job_name = target.job_name;
+    if (target.job_id.empty()) target.job_id = history->job_id;
+    if (target.job_name.empty()) target.job_name = history->job_name;
+  }
+  // Prefer one transport per printer model, but fill absent measurements
+  // independently. Use the original measurement time, never the loop time.
+  auto merge_field = [&](auto& value, auto local_value, auto cloud_value,
+                         uint64_t MetricTimestamps::*time, auto saved) {
+    const auto local_time = local.metric_times.*time ? local.metric_times.*time :
+        (local_value > 0 ? local.local_last_update_ms : 0);
+    const auto cloud_core = cloud.live_data_last_update_ms ? cloud.live_data_last_update_ms : cloud.last_update_ms;
+    const auto cloud_time = cloud.metric_times.*time ? cloud.metric_times.*time :
+        (cloud_value > 0 ? cloud_core : 0);
+    // Layer count is slicer metadata and often appears only once per job.
+    // A status-only heartbeat cannot renew the time of a dynamic measurement.
+    const bool fixed = time == &MetricTimestamps::total_layers;
+    const bool local_valid = use_local && local_time &&
+        (fixed || is_recent_enough(local_time, now_ms, kLocalSourceFreshMs));
+    const bool cloud_valid = use_cloud && cloud_time &&
+        (fixed || is_recent_enough(cloud_time, now_ms, kCloudSourceFreshMs));
+    if (local_valid || cloud_valid) {
+      const bool choose_cloud = cloud_valid && (prefer_cloud || !local_valid);
+      value = choose_cloud ? cloud_value : local_value;
+      target.metric_times.*time = choose_cloud ? cloud_time : local_time;
+      if (target.metrics_source == FieldSource::kNone) {
+        target.metrics_source = choose_cloud ? FieldSource::kCloud : FieldSource::kLocal;
+      }
+      if (history) {
+        history->*saved = value;
+        history->times.*time = target.metric_times.*time;
+      }
+    } else if (history && is_recent_enough(history->times.*time, now_ms, kRetainMetricsMs)) {
+      value = history->*saved;
+      target.metric_times.*time = history->times.*time;
+      target.metrics_stale = true;
+    }
+  };
+  merge_field(target.progress_percent, local.progress_percent, cloud.progress_percent,
+              &MetricTimestamps::progress, &StatusHistory::progress);
+  target.progress_is_download_related = target.metrics_source == FieldSource::kCloud ?
+      cloud.progress_is_download_related :
+      target.metrics_source == FieldSource::kLocal && local.progress_is_download_related;
+  merge_field(target.remaining_seconds, local.remaining_seconds, cloud.remaining_seconds,
+              &MetricTimestamps::remaining, &StatusHistory::remaining);
+  merge_field(target.current_layer, local.current_layer, cloud.current_layer,
+              &MetricTimestamps::current_layer, &StatusHistory::current_layer);
+  merge_field(target.total_layers, local.total_layers, cloud.total_layers,
+              &MetricTimestamps::total_layers, &StatusHistory::total_layers);
+}
 void apply_local_temperature_bundle(PrinterSnapshot& target, const PrinterSnapshot& local_snapshot) {
   target.nozzle_temp_c = local_snapshot.nozzle_temp_c;
   target.nozzle_temp_known = local_snapshot.nozzle_temp_known;
@@ -563,18 +557,17 @@ void apply_local_temperature_bundle(PrinterSnapshot& target, const PrinterSnapsh
 
 void apply_cloud_temperature_bundle(PrinterSnapshot& target, const BambuCloudSnapshot& cloud_snapshot,
                                     uint64_t now_ms) {
-  (void)now_ms;
   target.nozzle_temp_known =
-      cloud_temperature_known(cloud_snapshot.nozzle_temp_last_update_ms, cloud_snapshot.connected);
+      cloud_temperature_known(cloud_snapshot.nozzle_temp_last_update_ms, cloud_snapshot.connected, now_ms);
   target.nozzle_temp_c = target.nozzle_temp_known ? cloud_snapshot.nozzle_temp_c : 0.0f;
   target.bed_temp_known =
-      cloud_temperature_known(cloud_snapshot.bed_temp_last_update_ms, cloud_snapshot.connected);
+      cloud_temperature_known(cloud_snapshot.bed_temp_last_update_ms, cloud_snapshot.connected, now_ms);
   target.bed_temp_c = target.bed_temp_known ? cloud_snapshot.bed_temp_c : 0.0f;
   target.chamber_temp_known =
-      cloud_temperature_known(cloud_snapshot.chamber_temp_last_update_ms, cloud_snapshot.connected);
+      cloud_temperature_known(cloud_snapshot.chamber_temp_last_update_ms, cloud_snapshot.connected, now_ms);
   target.chamber_temp_c = target.chamber_temp_known ? cloud_snapshot.chamber_temp_c : 0.0f;
   target.secondary_nozzle_temp_known = cloud_temperature_known(
-      cloud_snapshot.secondary_nozzle_temp_last_update_ms, cloud_snapshot.connected);
+      cloud_snapshot.secondary_nozzle_temp_last_update_ms, cloud_snapshot.connected, now_ms);
   target.secondary_nozzle_temp_c =
       target.secondary_nozzle_temp_known ? cloud_snapshot.secondary_nozzle_temp_c : 0.0f;
   if (cloud_snapshot.active_nozzle_index >= 0) {
@@ -623,7 +616,7 @@ void apply_cloud_error_bundle(PrinterSnapshot& target, const BambuCloudSnapshot&
 }
 
 void apply_cloud_preview_bundle(PrinterSnapshot& target, const BambuCloudSnapshot& cloud_snapshot) {
-  target.preview_url = cloud_snapshot.preview_url;
+  target.has_preview_url = cloud_snapshot.has_preview_url;
   target.preview_blob = cloud_snapshot.preview_blob;
   target.preview_title = cloud_snapshot.preview_title;
 }
@@ -941,40 +934,53 @@ void resolve_ui_state(PrinterSnapshot& snapshot) {
   apply_resolved_detail(snapshot);
 }
 
-PrinterSnapshot merge_status_sources(const PrinterSnapshot& local_snapshot, bool local_printer_enabled,
-                                     const BambuCloudSnapshot& cloud_snapshot,
-                                     SourceMode source_mode, uint64_t now_ms,
+bool local_status_fresh(const PrinterSnapshot& snapshot, uint64_t now_ms) {
+  return snapshot.local_connected &&
+         is_recent_enough(snapshot.local_last_update_ms, now_ms, kLocalSourceFreshMs);
+}
+
+bool local_can_supply_status(const PrinterSnapshot& snapshot, uint64_t now_ms) {
+  if (!local_status_fresh(snapshot, now_ms) || !local_state_has_priority_signal(snapshot))
+    return false;
+  // Partial status heartbeats cannot substitute for measurements during a print.
+  return snapshot.lifecycle != PrintLifecycleState::kPrinting ||
+         is_recent_enough(snapshot.metric_times.progress, now_ms, kLocalSourceFreshMs);
+}
+
+StatusInputs::StatusInputs(PrinterSnapshot lan, BambuCloudSnapshot remote, bool enabled,
+                           SourceMode source_mode, const std::string& selected)
+    : local(std::move(lan)), cloud(std::move(remote)), local_enabled(enabled),
+      mode(source_mode), serial(selected) {
+  if (!serial.empty() && local.resolved_serial != serial) {
+    local = {};
+    local_enabled = false;
+  }
+  const bool conflict = serial.empty() && local_enabled && mode == SourceMode::kHybrid &&
+      !local.resolved_serial.empty() && !cloud.resolved_serial.empty() &&
+      local.resolved_serial != cloud.resolved_serial;
+  if (conflict || (!serial.empty() && cloud.resolved_serial != serial)) cloud = {};
+}
+
+PrinterSnapshot merge_status_sources(const StatusInputs& sources, uint64_t now_ms,
                                      bool wifi_connected, const std::string& wifi_ip,
-                                     const std::string& selected_serial) {
-  if (!selected_serial.empty()) {
-    const bool local_matches = policy::same_printer(selected_serial, local_snapshot.resolved_serial);
-    const bool cloud_matches = policy::same_printer(selected_serial, cloud_snapshot.resolved_serial);
-    if ((!local_matches && local_printer_enabled) || (!cloud_matches && cloud_snapshot.configured)) {
-      PrinterSnapshot local = local_matches ? local_snapshot : PrinterSnapshot{};
-      local.resolved_serial = selected_serial;
-      BambuCloudSnapshot cloud = cloud_matches ? cloud_snapshot : BambuCloudSnapshot{};
-      return merge_status_sources(local, local_printer_enabled && local_matches, cloud,
-          source_mode, now_ms, wifi_connected, wifi_ip, {});
-    }
-  }
-  const bool conflicting_identity = local_printer_enabled &&
-      !local_snapshot.resolved_serial.empty() && !cloud_snapshot.resolved_serial.empty() &&
-      local_snapshot.resolved_serial != cloud_snapshot.resolved_serial;
-  if (conflicting_identity && source_mode == SourceMode::kHybrid) {
-    BambuCloudSnapshot excluded;
-    return merge_status_sources(local_snapshot, local_printer_enabled, excluded, source_mode,
-                           now_ms, wifi_connected, wifi_ip);
-  }
+                                     StatusHistory& history) {
+  const auto& local_snapshot = sources.local;
+  const auto& cloud_snapshot = sources.cloud;
+  const auto source_mode = sources.mode;
+  const bool local_printer_enabled = sources.local_enabled;
   PrinterSnapshot snapshot;
   const bool local_enabled = source_mode != SourceMode::kCloudOnly && local_printer_enabled;
   const bool cloud_enabled = source_mode != SourceMode::kLocalOnly && cloud_snapshot.configured;
-  const bool use_local_command = !local_snapshot.command_detail.empty() && local_enabled;
-  snapshot.command_pending = use_local_command ? local_snapshot.command_pending :
-      (cloud_enabled && cloud_snapshot.command_pending);
+  const bool pending_local = local_enabled && local_snapshot.command_pending;
+  const bool pending_cloud = cloud_enabled && cloud_snapshot.command_pending;
+  const bool use_local_command = pending_local ||
+      (!pending_cloud && local_enabled && !local_snapshot.command_detail.empty());
+  snapshot.command_pending = pending_local || pending_cloud;
   snapshot.command_detail = use_local_command ? local_snapshot.command_detail :
       (cloud_enabled ? cloud_snapshot.command_detail : "");
   copy_source_metadata(snapshot, local_snapshot, local_printer_enabled, cloud_snapshot,
                        wifi_connected, wifi_ip);
+  if (!sources.serial.empty()) snapshot.resolved_serial = sources.serial;
   apply_base_state_for_mode(snapshot, source_mode, local_snapshot, local_enabled, cloud_snapshot,
                             cloud_enabled);
 
@@ -990,7 +996,6 @@ PrinterSnapshot merge_status_sources(const PrinterSnapshot& local_snapshot, bool
       make_cloud_source_adapter(cloud_snapshot, cloud_enabled, now_ms);
   if (prefer_cloud_status) {
     local_source.status_usable = local_source.status_usable && !cloud_source.status_usable;
-    local_source.metrics_usable = local_source.metrics_usable && !cloud_source.metrics_usable;
     local_source.temperatures_usable =
         local_source.temperatures_usable && !cloud_source.temperatures_usable;
     local_source.light_usable = local_source.light_usable && !cloud_source.light_usable;
@@ -1004,15 +1009,14 @@ PrinterSnapshot merge_status_sources(const PrinterSnapshot& local_snapshot, bool
     snapshot.status_source = FieldSource::kCloud;
     apply_cloud_status_bundle(snapshot, cloud_snapshot);
   }
-
-  if (local_source.metrics_usable) {
-    snapshot.metrics_source = FieldSource::kLocal;
-    apply_local_metrics_bundle(snapshot, local_snapshot);
-  } else if (cloud_source.metrics_usable) {
-    snapshot.metrics_source = FieldSource::kCloud;
-    apply_cloud_metrics_bundle(snapshot, cloud_snapshot);
+  if (local_source.error_usable) {
+    apply_local_error_bundle(snapshot, local_snapshot);
+  } else if (cloud_source.error_usable) {
+    apply_cloud_error_bundle(snapshot, cloud_snapshot);
   }
 
+  merge_metrics(snapshot, local_snapshot, cloud_snapshot, local_source.metrics_usable,
+                cloud_source.metrics_usable, prefer_cloud_status, now_ms, &history);
   // The slicer-side filament estimate (weight / length) is only ever
   // reported by the Bambu Cloud task descriptor — local MQTT has no
   // equivalent field. When local metrics win the routing decision we
@@ -1050,39 +1054,31 @@ PrinterSnapshot merge_status_sources(const PrinterSnapshot& local_snapshot, bool
     snapshot.chamber_light_state_known = true;
     snapshot.chamber_light_on = cloud_snapshot.chamber_light_on;
   }
-  if (local_source.error_usable) {
-    apply_local_error_bundle(snapshot, local_snapshot);
-  } else if (cloud_source.error_usable) {
-    apply_cloud_error_bundle(snapshot, cloud_snapshot);
-  }
-
-  if (local_source.ams_usable) {
-    snapshot.hw_switch_state = local_snapshot.hw_switch_state;
-    snapshot.tray_now = local_snapshot.tray_now;
-    snapshot.tray_tar = local_snapshot.tray_tar;
+  // A printer can report an external spool and tray state without any AMS.
+  const auto spool_field = [&](int local, int cloud) {
+    if (local_source.fresh && local >= 0) return local;
+    return cloud_source.fresh ? cloud : -1;
+  };
+  snapshot.hw_switch_state = spool_field(local_snapshot.hw_switch_state, cloud_snapshot.hw_switch_state);
+  snapshot.tray_now = spool_field(local_snapshot.tray_now, cloud_snapshot.tray_now);
+  snapshot.tray_tar = spool_field(local_snapshot.tray_tar, cloud_snapshot.tray_tar);
+  snapshot.ams_status_main = spool_field(local_snapshot.ams_status_main, cloud_snapshot.ams_status_main);
+  const bool local_spool = local_source.ams_usable && local_snapshot.ams->external_spool.present;
+  const bool cloud_spool = cloud_source.ams_usable && cloud_snapshot.ams->external_spool.present;
+  if (snapshot.tray_tar == 254 && local_spool != cloud_spool) {
+    snapshot.ams = local_spool ? local_snapshot.ams : cloud_snapshot.ams;
+  } else if (local_source.ams_usable && (local_snapshot.ams->count || !cloud_source.ams_usable ||
+                                        (!cloud_snapshot.ams->count && local_spool))) {
     snapshot.ams = local_snapshot.ams;
   } else if (cloud_source.ams_usable) {
-    snapshot.hw_switch_state = cloud_snapshot.hw_switch_state;
-    snapshot.tray_now = cloud_snapshot.tray_now;
-    snapshot.tray_tar = cloud_snapshot.tray_tar;
     snapshot.ams = cloud_snapshot.ams;
   }
-
   if (cloud_enabled && cloud_preview_available(cloud_snapshot, now_ms)) {
     snapshot.preview_source = FieldSource::kCloud;
     apply_cloud_preview_bundle(snapshot, cloud_snapshot);
   }
   if (local_enabled && local_camera_available(local_snapshot)) {
     snapshot.camera_source = FieldSource::kLocal;
-  }
-
-  if (snapshot.job_name.empty() && !local_snapshot.job_name.empty() &&
-      local_source.metrics_usable) {
-    snapshot.job_name = local_snapshot.job_name;
-  }
-  if (snapshot.job_name.empty() && !cloud_snapshot.preview_title.empty() &&
-      cloud_source.metrics_usable) {
-    snapshot.job_name = cloud_snapshot.preview_title;
   }
 
   if (snapshot.detail.empty()) {

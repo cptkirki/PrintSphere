@@ -8,6 +8,7 @@
 
 #include "esp_log.h"
 #include "esp_netif_sntp.h"
+#include "sdkconfig.h"
 #include "esp_sntp.h"
 
 namespace printsphere::time_sync {
@@ -142,7 +143,7 @@ void start_sntp_if_needed() {
   if (g_sntp_started) {
     return;
   }
-  esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+  esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG(CONFIG_PRINTSPHERE_NTP_SERVER);
   cfg.start = true;
   cfg.smooth_sync = false;
   const esp_err_t err = esp_netif_sntp_init(&cfg);
@@ -151,7 +152,7 @@ void start_sntp_if_needed() {
     return;
   }
   g_sntp_started = true;
-  ESP_LOGI(kTag, "SNTP started (pool.ntp.org)");
+  ESP_LOGI(kTag, "SNTP started (%s)", CONFIG_PRINTSPHERE_NTP_SERVER);
 }
 
 }  // namespace printsphere::time_sync

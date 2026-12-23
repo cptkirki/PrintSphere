@@ -1,0 +1,219 @@
+--- a/esp_lv_adapter.c
++++ b/esp_lv_adapter.c
+@@ -27,6 +27,9 @@
+ #include "display_manager.h"
+ #include "display_bridge.h"
+ #include "bridge/common/display_bridge_common.h"
++#ifdef PRINTSPHERE_AMOLED_ASYNC_TE
++#include "display_te_sync.h"
++#endif
+ 
+ /* Tag for logging */
+ static const char *TAG = "esp_lvgl:adapter";
+@@ -834,6 +837,18 @@
+         adapter_auto_sleep_notify_task_from_isr();
+     }
+ }
++
++#ifdef PRINTSPHERE_AMOLED_ASYNC_TE
++/* The caller holds the LVGL lock through the subsequent panel command. */
++esp_err_t printsphere_wait_te_idle(lv_display_t *disp, int32_t timeout_ms)
++{
++    esp_lv_adapter_display_node_t *node = display_manager_get_node(disp);
++    if (!node) {
++        return ESP_ERR_INVALID_STATE;
++    }
++    return esp_lv_adapter_te_sync_wait_idle(node->cfg.te_ctx, timeout_ms);
++}
++#endif
+ 
+ esp_err_t esp_lv_adapter_refresh_now(lv_display_t *disp)
+ {
+@@ -1706,6 +1721,10 @@
+             esp_lv_adapter_unlock();
+         }
+ 
++        /* Invalidation or a TX callback may have already notified this worker.
++         * Leave the LVGL mutex available to lower-priority writers first. */
++        vTaskDelay(pdMS_TO_TICKS(2));
++
+         if (adapter_auto_sleep_should_enter(next_delay_ms_raw)) {
+             (void)adapter_auto_sleep_enter(next_delay_ms_raw);
+             continue;
+--- a/lvgl_bridge_v9.c
++++ b/lvgl_bridge_v9.c
+@@ -34,6 +34,12 @@
+ #include "common/display_bridge_common.h"
+ #include "common/display_pending_regions.h"
+ #include "common/display_rgb565.h"
++
++/* Optional application diagnostics. Called only from task context. */
++extern void printsphere_display_trace(unsigned phase) __attribute__((weak));
++#define PRINTSPHERE_DISPLAY_TRACE(phase) do { \
++    if (printsphere_display_trace) printsphere_display_trace(phase); \
++} while (0)
+ 
+ #if SOC_MIPI_DSI_SUPPORTED
+ #include "esp_lcd_mipi_dsi.h"
+@@ -763,18 +769,24 @@
+         return;
+     }
+ 
+-    while (true) {
+-        bool done = false;
+-
++    PRINTSPHERE_DISPLAY_TRACE(7);
++    bool warned = false;
++    for (;;) {
+         portENTER_CRITICAL(&impl->double_sync_lock);
+-        done = !impl->double_wait_active;
++        const bool done = !impl->double_wait_active;
+         portEXIT_CRITICAL(&impl->double_sync_lock);
+-
+         if (done) {
++            PRINTSPHERE_DISPLAY_TRACE(0);
+             return;
+         }
+ 
+-        (void)xSemaphoreTake(impl->double_wait_sem, portMAX_DELAY);
++        /* Recheck the ISR flag after a missed wake. A timeout alone never
++         * transfers ownership of the framebuffer. */
++        if (xSemaphoreTake(impl->double_wait_sem, pdMS_TO_TICKS(250)) != pdTRUE && !warned) {
++            warned = true;
++            PRINTSPHERE_DISPLAY_TRACE(8);
++            ESP_LOGW(TAG, "RGB frame acknowledgement delayed; retaining framebuffer");
++        }
+     }
+ }
+ 
+@@ -2630,6 +2642,22 @@
+     }
+ }
+ 
++static void display_bridge_v9_wait_sync_te(esp_lv_adapter_display_bridge_v9_t *impl)
++{
++#if defined(PRINTSPHERE_HW_VARIANT_AMOLED_1_75)
++    /* Only the PrintSphere SYNC_FULL wrapper has already drained every DMA
++     * chunk on successful return. The separate ISR wake may safely expire. */
++    if (impl->cfg.te_ctx && impl->flush_wait_sem &&
++            impl->cfg.base.profile.interface == ESP_LV_ADAPTER_PANEL_IF_OTHER) {
++        if (xSemaphoreTake(impl->flush_wait_sem, pdMS_TO_TICKS(200)) != pdTRUE) {
++            ESP_LOGW(TAG, "AMOLED TX completion missing 200 ms after DMA drain");
++        }
++        return;
++    }
++#endif
++    display_bridge_waiter_take(impl->flush_wait_sem);
++}
++
+ /**
+  * @brief GPIO TE synchronized flush
+  */
+@@ -2649,12 +2677,15 @@
+     const int offsety1 = area->y1;
+     const int offsety2 = area->y2;
+ 
++    PRINTSPHERE_DISPLAY_TRACE(1);
+     compact_stride_to_packed(color_map, area, disp, bridge_color_bytes(impl));
+ 
++#ifndef PRINTSPHERE_AMOLED_STAGE_RGB565_SWAP
+     if (impl->cfg.base.profile.interface == ESP_LV_ADAPTER_PANEL_IF_OTHER &&
+             lv_display_get_color_format(disp) == LV_COLOR_FORMAT_RGB565) {
+         lv_draw_sw_rgb565_swap(color_map, lv_area_get_size(area));
+     }
++#endif
+ 
+     size_t flush_size = (size_t)lv_area_get_size(area) * bridge_color_bytes(impl);
+ 
+@@ -2663,6 +2694,7 @@
+         esp_lv_adapter_te_sync_begin_frame(impl->cfg.te_ctx, flush_size);
+     }
+ 
++    PRINTSPHERE_DISPLAY_TRACE(2);
+     /* Wait for TE signal to avoid tearing */
+     if (impl->cfg.te_ctx) {
+         (void)esp_lv_adapter_te_sync_wait_for_vsync(impl->cfg.te_ctx);
+@@ -2674,22 +2706,25 @@
+ 
+     /* Drop a stale completion wakeup before kicking off a new transfer. */
+     display_bridge_waiter_drain(impl->flush_wait_sem);
++    PRINTSPHERE_DISPLAY_TRACE(3);
+     esp_err_t ret = esp_lcd_panel_draw_bitmap(panel_handle, offsetx1, offsety1, offsetx2 + 1, offsety2 + 1, color_map);
+     if (ret != ESP_OK) {
+         ESP_LOGE(TAG, "Draw bitmap failed: %s", esp_err_to_name(ret));
+         if (impl->cfg.te_ctx) {
+             esp_lv_adapter_te_sync_record_tx_done(impl->cfg.te_ctx);
+         }
++        PRINTSPHERE_DISPLAY_TRACE(0);
+         display_manager_flush_ready(disp);
+         return;
+     }
+ 
+-    /* Wait for transmission to complete */
+-    display_bridge_waiter_take(impl->flush_wait_sem);
++    PRINTSPHERE_DISPLAY_TRACE(4);
++    display_bridge_v9_wait_sync_te(impl);
+     if (impl->cfg.te_ctx) {
+         esp_lv_adapter_te_sync_record_tx_done(impl->cfg.te_ctx);
+     }
+ 
++    PRINTSPHERE_DISPLAY_TRACE(0);
+     display_manager_flush_ready(disp);
+ }
+ 
+--- a/display_te_sync.c
++++ b/display_te_sync.c
+@@ -15,6 +15,15 @@
+ #include "esp_rom_sys.h"
+ #include "driver/gpio.h"
+ #include "display_te_sync.h"
++
++#if defined(PRINTSPHERE_AMOLED_ASYNC_TE)
++extern void printsphere_display_trace(unsigned phase) __attribute__((weak));
++#define PRINTSPHERE_DISPLAY_TRACE(phase) do { \
++    if (printsphere_display_trace) printsphere_display_trace(phase); \
++} while (0)
++#else
++#define PRINTSPHERE_DISPLAY_TRACE(phase) ((void)0)
++#endif
+ 
+ struct esp_lv_adapter_te_sync_context {
+     esp_lv_adapter_te_sync_config_t cfg;
+@@ -72,6 +81,7 @@
+             continue;
+         }
+ 
++        PRINTSPHERE_DISPLAY_TRACE(2);
+         esp_lv_adapter_te_sync_begin_frame(ctx, job.transfer_bytes);
+         uint8_t timeout_count = 0;
+         while (!ctx->stop_requested && esp_lv_adapter_te_sync_wait_for_vsync(ctx) != ESP_OK &&
+@@ -84,8 +94,21 @@
+             for (size_t transfer_index = 0; transfer_index < job.transfer_count && !ctx->stop_requested;
+                     transfer_index++) {
+                 (void)xSemaphoreTake(ctx->tx_done_sem, 0);
++                PRINTSPHERE_DISPLAY_TRACE(3);
+                 esp_err_t ret = job.start_tx(job.user_ctx, transfer_index);
+                 if (ret == ESP_OK) {
++                    PRINTSPHERE_DISPLAY_TRACE(4);
++#if defined(PRINTSPHERE_AMOLED_ASYNC_TE)
++                    /* A single full-frame draw through the PrintSphere BSP drains
++                     * SPI DMA before returning ESP_OK. Keep the upstream ownership
++                     * wait for bounce buffers and multi-transfer jobs. */
++                    if (!job.prepare_tx && job.transfer_count == 1) {
++                        if (xSemaphoreTake(ctx->tx_done_sem, pdMS_TO_TICKS(200)) != pdTRUE) {
++                            ESP_LOGW(TAG, "Async AMOLED TX completion missing 200 ms after DMA drain");
++                        }
++                        continue;
++                    }
++#endif
+                     esp_err_t next_prepare_ret = ESP_OK;
+                     if (job.prepare_tx && transfer_index + 1 < job.transfer_count) {
+                         next_prepare_ret = job.prepare_tx(job.user_ctx, transfer_index + 1);
+@@ -115,6 +138,7 @@
+             ESP_LOGE(TAG, "Dropping async frame after %u TE timeouts", TE_ASYNC_MAX_TIMEOUTS);
+         }
+ 
++        PRINTSPHERE_DISPLAY_TRACE(0);
+         if (!ctx->stop_requested) {
+             job.done(job.user_ctx);
+         }

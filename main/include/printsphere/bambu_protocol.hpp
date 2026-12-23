@@ -1,22 +1,11 @@
 #pragma once
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <string_view>
 #include "cJSON.h"
 #include "printsphere/printer_state.hpp"
 
 namespace printsphere {
-inline bool should_reset_cloud_job_metrics(PrintLifecycleState previous, PrintLifecycleState next,
-                                          std::string_view previous_job, std::string_view current_job) {
-  if (previous == next) return false;
-  if (next == PrintLifecycleState::kPrinting && previous == PrintLifecycleState::kPaused) {
-    // A resume patch can omit every metric. Keep the paused job's values
-    // unless the printer identifies a different job.
-    return !previous_job.empty() && !current_job.empty() && previous_job != current_job;
-  }
-  return next == PrintLifecycleState::kPreparing || next == PrintLifecycleState::kPrinting;
-}
-
 inline std::shared_ptr<AmsSnapshot> detached_ams(const std::shared_ptr<AmsSnapshot>& current) {
   return current ? std::make_shared<AmsSnapshot>(*current) : nullptr;
 }
@@ -25,21 +14,44 @@ inline bool tray_is_explicitly_empty(const cJSON* tray) {
   return cJSON_IsNull(type) || (cJSON_IsString(type) && type->valuestring[0] == 0);
 }
 
+// AMS byte fields occur as numbers or decimal strings. Positional IDs are
+// allowed only when the ID is absent, never when an explicit ID is invalid.
+inline int ams_byte(const cJSON* object, const char* key, int missing = -1) {
+  const cJSON* item = cJSON_GetObjectItemCaseSensitive(object, key);
+  if (!item) return missing;
+  if (cJSON_IsNumber(item)) {
+    return item->valueint >= 0 && item->valueint <= 255 && item->valueint == item->valuedouble
+        ? item->valueint : -1;
+  }
+  if (!cJSON_IsString(item) || !item->valuestring || !*item->valuestring) return -1;
+  int value = 0;
+  for (const char* digit = item->valuestring; *digit; ++digit) {
+    if (*digit < '0' || *digit > '9') return -1;
+    value = value * 10 + (*digit - '0');
+    if (value > 255) return -1;
+  }
+  return value;
+}
+
+// P2S/H2 encode the slot in bits 0..7 and the AMS ID in bits 8..15.
+// Unit 255 is the main external spool (legacy tray_now 254).
 inline int protocol_snow_tray(const cJSON* print, int active_nozzle) {
   const cJSON* device = cJSON_GetObjectItemCaseSensitive(print, "device");
   const cJSON* extruder = cJSON_GetObjectItemCaseSensitive(device, "extruder");
   const cJSON* info = cJSON_GetObjectItemCaseSensitive(extruder, "info");
   const cJSON* item = nullptr;
   cJSON_ArrayForEach(item, info) {
-    const cJSON* id = cJSON_GetObjectItemCaseSensitive(item, "id");
-    const int nozzle = cJSON_IsString(id) ? std::atoi(id->valuestring) :
-                       (cJSON_IsNumber(id) ? id->valueint : -1);
-    if (nozzle != (active_nozzle >= 0 ? active_nozzle : 0)) continue;
+    if (ams_byte(item, "id") != (active_nozzle >= 0 ? active_nozzle : 0)) continue;
     const cJSON* snow = cJSON_GetObjectItemCaseSensitive(item, "snow");
-    if (!cJSON_IsNumber(snow)) return -1;
-    const int ams = (snow->valueint >> 8) & 255;
-    const int slot = snow->valueint & 255;
-    return ams == 255 ? 254 : policy::tray_id(ams, slot);
+    if (!cJSON_IsNumber(snow) || snow->valuedouble < 0 || snow->valuedouble > UINT32_MAX ||
+        std::floor(snow->valuedouble) != snow->valuedouble) return -1;
+    const uint32_t packed = static_cast<uint32_t>(snow->valuedouble);
+    const int ams = (packed >> 8) & 255;
+    const int slot = packed & 255;
+    if (ams == 255) return 254;
+    if (ams == 0 && slot >= 254) return slot;
+    if (policy::ams_index(ams) < 0 || (ams < 128 && slot >= kMaxAmsTrays)) return -1;
+    return policy::tray_id(ams, slot);
   }
   return -1;
 }
@@ -82,18 +94,25 @@ inline void merge_nozzle_temperature_patch(const cJSON* array, int active_nozzle
 
 inline bool json_mask(const cJSON* object, const char* key, uint32_t* mask) {
   const cJSON* value = cJSON_GetObjectItemCaseSensitive(object, key);
-  if (cJSON_IsNumber(value)) { *mask = static_cast<uint32_t>(value->valuedouble); return true; }
+  if (cJSON_IsNumber(value)) {
+    if (value->valuedouble < 0 || value->valuedouble > UINT32_MAX ||
+        std::floor(value->valuedouble) != value->valuedouble) return false;
+    *mask = static_cast<uint32_t>(value->valuedouble);
+    return true;
+  }
   if (!cJSON_IsString(value) || !value->valuestring || !*value->valuestring) return false;
-  char* end = nullptr;
-  const unsigned long parsed = std::strtoul(value->valuestring, &end, 16);
-  if (!end || *end) return false;
-  *mask = static_cast<uint32_t>(parsed);
+  const char* hex = value->valuestring;
+  if (hex[0] == '0' && (hex[1] == 'x' || hex[1] == 'X')) hex += 2;
+  const size_t digits = std::strspn(hex, "0123456789ABCDEFabcdef");
+  if (!digits || digits > 8 || hex[digits]) return false;
+  *mask = static_cast<uint32_t>(std::strtoul(hex, nullptr, 16));
   return true;
 }
 
 inline bool is_full_report(const cJSON* root, const cJSON* print) {
+  const cJSON* marker = cJSON_GetObjectItemCaseSensitive(root, "pushall");
   const cJSON* command = cJSON_GetObjectItemCaseSensitive(print, "command");
-  return cJSON_GetObjectItemCaseSensitive(root, "pushall") ||
+  return (marker && !cJSON_IsFalse(marker) && !cJSON_IsNull(marker)) ||
       (cJSON_IsString(command) && std::strcmp(command->valuestring, "pushall") == 0);
 }
 
@@ -101,17 +120,12 @@ inline bool is_full_report(const cJSON* root, const cJSON* print) {
 // mask or an explicitly identified full report removes an AMS/slot.
 inline void apply_ams_presence(const cJSON* ams, AmsSnapshot& state) {
   uint32_t units = 0;
-  if (json_mask(ams, "ams_exist_bits", &units)) {
-    for (int i = 0; i < 4; ++i) {
-      if (!(units & (1U << i))) state.units[i] = {};
-    }
-  }
   const cJSON* array = cJSON_GetObjectItemCaseSensitive(ams, "ams");
+  if (!cJSON_IsArray(array)) array = nullptr;
   const cJSON* item = nullptr;
+  int position = 0;
   cJSON_ArrayForEach(item, array) {
-    const cJSON* id = cJSON_GetObjectItemCaseSensitive(item, "id");
-    const int protocol_id = cJSON_IsString(id) ? std::atoi(id->valuestring) :
-                            (cJSON_IsNumber(id) ? id->valueint : -1);
+    const int protocol_id = ams_byte(item, "id", position++);
     const int index = policy::ams_index(protocol_id);
     uint32_t trays = 0;
     if (index < 0 || !json_mask(item, "tray_exist_bits", &trays)) continue;
@@ -123,27 +137,17 @@ inline void apply_ams_presence(const cJSON* ams, AmsSnapshot& state) {
       else unit.trays[slot].present = true;
     }
   }
+  // An absent regular unit overrides any stale tray mask for that unit.
+  // The HT units use sparse IDs and are outside the four-bit unit mask.
+  if (json_mask(ams, "ams_exist_bits", &units)) {
+    for (int i = 0; i < 4; ++i) {
+      if (!(units & (1U << i))) state.units[i] = {};
+    }
+  }
   state.count = 0;
   for (int i = 0; i < kMaxAmsUnits; ++i) {
     if (state.units[i].present) state.count = i + 1;
   }
 }
 
-inline bool has_core_status(const cJSON* print) {
-  for (const char* key : {"gcode_state", "mc_percent", "layer_num", "mc_remaining_time", "stg_cur",
-                         "stage", "status", "task_state", "taskState", "print_status"}) {
-    if (cJSON_GetObjectItemCaseSensitive(print, key)) return true;
-  }
-  return false;
-}
-
-inline bool has_temperature_patch(const cJSON* object) {
-  if (!object) return false;
-  for (const cJSON* item = object->child; item; item = item->next) {
-    if (item->string && (std::strcmp(item->string, "temp") == 0 ||
-        std::strcmp(item->string, "temperature") == 0)) return true;
-    if ((cJSON_IsArray(item) || cJSON_IsObject(item)) && has_temperature_patch(item)) return true;
-  }
-  return false;
-}
 }  // namespace printsphere

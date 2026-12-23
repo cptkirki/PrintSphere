@@ -39,6 +39,9 @@ idf_component_register(
     SRCS
         "app_main.cpp"
         "src/application.cpp"
+        "src/memory.cpp"
+        "src/ams_report.cpp"
+        "src/sensor_report.cpp"
         "src/audio_notifier.cpp"
         "src/bambu_status.cpp"
         "src/bambu_cloud_client.cpp"
@@ -52,8 +55,11 @@ idf_component_register(
         "include/font/mdi_30.c"
         "include/font/mdi_40.c"
         "src/pmu.cpp"
+        "src/camera_frame.cpp"
         "src/p1s_camera_client.cpp"
         "src/printer_client.cpp"
+        "src/printer_report.cpp"
+        "src/mqtt_report.cpp"
         "src/printer_state.cpp"
         "src/debug_log_buffer.cpp"
         "src/setup_portal.cpp"
@@ -75,6 +81,9 @@ idf_component_register(
     PRIV_REQUIRES
         ${PRINTSPHERE_MAIN_PRIV_REQUIRES}
 )
+
+# Redirect only esp_new_jpeg's aligned scratch allocator. The library stays stock.
+target_link_options(${COMPONENT_LIB} INTERFACE "LINKER:--wrap=jpeg_calloc_align_inner")
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE
     PRINTSPHERE_RELEASE_VERSION="${PRINTSPHERE_RELEASE_VERSION}"

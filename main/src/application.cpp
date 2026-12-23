@@ -14,6 +14,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "printsphere/error_lookup.hpp"
+#include "printsphere/memory.hpp"
 #include "printsphere/status_resolver.hpp"
 #include "printsphere/time_sync.hpp"
 
@@ -107,91 +108,10 @@ bool route_allows_local_jpeg_camera(SourceMode source_mode,
   return source_mode == SourceMode::kHybrid && local_snapshot.local_connected;
 }
 
-struct ChamberLightCommandPlan {
-  bool try_local = false;
-  bool try_cloud = false;
-};
-
-ChamberLightCommandPlan chamber_light_command_plan(SourceMode source_mode,
-                                                   bool hybrid_prefers_cloud,
-                                                   bool hybrid_local_status_supported_now,
-                                                   bool local_network_ready,
-                                                   bool local_printer_enabled,
-                                                   bool cloud_network_ready,
-                                                   const PrinterSnapshot& local_snapshot,
-                                                   const BambuCloudSnapshot& cloud_snapshot) {
-  ChamberLightCommandPlan plan;
-  switch (source_mode) {
-    case SourceMode::kLocalOnly:
-      plan.try_local = true;
-      break;
-    case SourceMode::kCloudOnly:
-      plan.try_cloud = true;
-      break;
-    case SourceMode::kHybrid:
-    default:
-      plan.try_local =
-          !hybrid_prefers_cloud && hybrid_local_status_supported_now && local_network_ready &&
-          local_printer_enabled &&
-          (local_snapshot.local_connected ||
-           printer_model_has_chamber_light(local_snapshot.local_model));
-      plan.try_cloud =
-          cloud_network_ready &&
-          (cloud_snapshot.connected || printer_model_has_chamber_light(cloud_snapshot.model));
-      break;
-  }
-  return plan;
-}
-
-void mark_chamber_light_state(PrinterSnapshot& snapshot, bool on) {
-  snapshot.chamber_light_supported = true;
-  snapshot.chamber_light_state_known = true;
-  snapshot.chamber_light_on = on;
-}
-
-void mark_chamber_light_state(BambuCloudSnapshot& snapshot, bool on) {
-  snapshot.chamber_light_supported = true;
-  snapshot.chamber_light_state_known = true;
-  snapshot.chamber_light_on = on;
-}
-
-// Decide whether a print-control command should be issued via the local broker,
-// the cloud broker, or both. Mirrors the chamber-light routing but does not
-// gate on chamber-light capability — pause/resume/stop is universal.
-struct PrintCommandPlan {
-  bool try_local = false;
-  bool try_cloud = false;
-};
-
-PrintCommandPlan print_command_plan(SourceMode source_mode, bool hybrid_prefers_cloud,
-                                    bool hybrid_local_status_supported_now,
-                                    bool local_network_ready, bool local_printer_enabled,
-                                    bool cloud_network_ready,
-                                    const PrinterSnapshot& local_snapshot,
-                                    const BambuCloudSnapshot& cloud_snapshot) {
-  PrintCommandPlan plan;
-  switch (source_mode) {
-    case SourceMode::kLocalOnly:
-      plan.try_local = true;
-      break;
-    case SourceMode::kCloudOnly:
-      plan.try_cloud = true;
-      break;
-    case SourceMode::kHybrid:
-    default:
-      plan.try_local = !hybrid_prefers_cloud && hybrid_local_status_supported_now &&
-                       local_network_ready && local_printer_enabled &&
-                       local_snapshot.local_connected;
-      plan.try_cloud = cloud_network_ready && cloud_snapshot.connected;
-      break;
-  }
-  return plan;
-}
-
 void wait_for_next_iteration(Ui& ui, TickType_t delay) {
   TickType_t remaining = delay;
   while (remaining > 0) {
-    if (ui.has_chamber_light_toggle_request() || ui.has_print_command_request() ||
+    if (ui.has_command() || ui.has_click() ||
         ui.has_wake_display_request() || ui.has_snapshot_refresh_request() ||
         ui.has_printer_switch_request()) {
       break;
@@ -206,7 +126,7 @@ void wait_for_next_iteration(Ui& ui, TickType_t delay) {
     vTaskDelay(slice);
     remaining -= slice;
 
-    if (ui.has_chamber_light_toggle_request() || ui.has_print_command_request() ||
+    if (ui.has_command() || ui.has_click() ||
         ui.has_wake_display_request() || ui.has_snapshot_refresh_request() ||
         ui.has_printer_switch_request()) {
       break;
@@ -237,6 +157,7 @@ Application::Application()
 }
 
 void Application::run() {
+  memory::initialize();
   esp_log_level_set("mbedtls", ESP_LOG_WARN);
   ESP_LOGI(kTag, "Bootstrapping native PrintSphere project");
 
@@ -330,39 +251,66 @@ void Application::run() {
 
   ESP_LOGI(kTag, "Bootstrap complete");
 
-  const int64_t healthy_boot_started = esp_timer_get_time();
-  bool boot_confirmed = false;
+  int64_t next_boot_check = esp_timer_get_time() + 10000000;
+  unsigned boot_query_failures = 0;
   uint64_t last_cards_refresh_ms = 0;
+  uint64_t selection_error_until = 0, command_error_until = 0;
+  int failed_index = -1;
   while (true) {
-    if (!boot_confirmed && esp_timer_get_time() - healthy_boot_started >= 10000000) {
+    // A landing after this point must still wake the next iteration, even
+    // when it happens during snapshot assembly or an image decode.
+    ui_.acknowledge_snapshot_refresh();
+    const auto now_us = esp_timer_get_time();
+    if (next_boot_check && now_us >= next_boot_check) {
+      next_boot_check = now_us + 5000000;
       esp_ota_img_states_t state;
-      if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
-          state == ESP_OTA_IMG_PENDING_VERIFY) {
-        ESP_ERROR_CHECK(esp_ota_mark_app_valid_cancel_rollback());
+      const auto err = esp_ota_get_state_partition(esp_ota_get_running_partition(), &state);
+      if (err != ESP_OK) {
+        // A first USB flash can have blank otadata. Retry read failures
+        // without polling flash continuously or assuming the image is valid.
+        if (++boot_query_failures <= 3)
+          ESP_LOGW(kTag, "Cannot check OTA state (%s), will retry", esp_err_to_name(err));
+        else
+          next_boot_check = now_us + 60000000;
+      } else if (state != ESP_OTA_IMG_PENDING_VERIFY) {
+        next_boot_check = 0;
+      } else if (boot_display_healthy(now_us, ui_.last_frame_us(), ui_.last_worker_us(),
+                                      ui_.standby_confirmed())) {
+        const auto confirm = esp_ota_mark_app_valid_cancel_rollback();
+        if (confirm == ESP_OK) {
+          next_boot_check = 0;
+          ESP_LOGI(kTag, "OTA confirmed: application tasks and display ready");
+        } else {
+          ESP_LOGE(kTag, "OTA confirmation failed (%s), will retry", esp_err_to_name(confirm));
+        }
+      } else {
+        ESP_LOGW(kTag, "OTA confirmation deferred until display progress");
       }
-      boot_confirmed = true;
     }
     const TickType_t now_tick = xTaskGetTickCount();
     const uint64_t now_ms = static_cast<uint64_t>(esp_timer_get_time() / 1000ULL);
+    memory::report_allocation_failure(now_ms);
     if (ui_.consume_portal_unlock_request()) {
       setup_portal_.request_unlock_pin();
     }
     const int switch_idx = ui_.consume_printer_switch_request();
     if (switch_idx >= 0 &&
         static_cast<uint8_t>(switch_idx) != config_store_.load_active_printer_index()) {
-      config_store_.save_active_printer_index(static_cast<uint8_t>(switch_idx));
-      const PrinterConnection new_conn = config_store_.load_active_printer_profile().to_connection();
-      printer_client_.configure(new_conn);
-      camera_client_.configure(new_conn);
-      applied_printer_connection_ = new_conn;
-      cloud_client_.configure(config_store_.load_cloud_credentials(), new_conn.serial);
-      ESP_LOGI(kTag, "Switched active printer to profile %d", switch_idx);
+      const auto err = config_store_.save_active_printer_index(static_cast<uint8_t>(switch_idx));
+      if (err != ESP_OK) {
+        failed_index = switch_idx;
+        selection_error_until = now_ms + 5000;
+        ESP_LOGW(kTag, "Cannot select printer %d (%s)", switch_idx, esp_err_to_name(err));
+      } else {
+        failed_index = -1;
+      }
+      last_cards_refresh_ms = 0;
     }
     if (last_cards_refresh_ms == 0 || ui_.is_config_page_active() ||
         now_ms - last_cards_refresh_ms >= 2000) {
       last_cards_refresh_ms = now_ms;
-      const auto profiles = config_store_.load_printer_profiles();
-      const uint8_t active_idx = config_store_.load_active_printer_index();
+      uint8_t active_idx = 0;
+      const auto profiles = config_store_.load_printer_profiles(&active_idx);
       // Apply LAN credentials discovered for the active cloud profile.
       PrinterConnection connection;
       for (const auto& profile : profiles) {
@@ -373,6 +321,16 @@ void Application::run() {
       if (connection.host != applied_printer_connection_.host ||
           connection.serial != applied_printer_connection_.serial ||
           connection.access_code != applied_printer_connection_.access_code) {
+        if (connection.serial != applied_printer_connection_.serial) {
+          status_history_ = {};
+          print_events_ = {};
+          last_local_print_live_ = last_cloud_print_live_ = false;
+          stop_banner_until_tick_ = 0;
+          chamber_light_override_active_ = false;
+          hybrid_local_gate_open_ = false;
+          local_mqtt_handoff_until_tick_ = 0;
+          cloud_client_.configure(config_store_.load_cloud_credentials(), connection.serial);
+        }
         printer_client_.configure(connection);
         camera_client_.configure(connection);
         applied_printer_connection_ = connection;
@@ -386,6 +344,7 @@ void Application::run() {
         ci.index = p.index;
         ci.serial = p.serial;
         ci.name = p.display_name.empty() ? p.serial : p.display_name;
+        if (p.index == failed_index && now_ms < selection_error_until) ci.name = "Save failed";
         ci.model = p.model;
         ci.host = p.host;
         ci.active = (p.index == active_idx);
@@ -406,8 +365,12 @@ void Application::run() {
     source_mode_ = config_store_.load_source_mode();
     const bool source_mode_changed = source_mode_ != last_source_mode_;
     const bool wifi_lost = !wifi_connected && last_wifi_connected_;
-    local_printer_enabled_ = printer_client_.is_configured();
-    PrinterSnapshot local_snapshot = printer_client_.snapshot();
+    const auto& selected_serial = applied_printer_connection_.serial;
+    local_printer_enabled_ = applied_printer_connection_.is_ready();
+    StatusInputs inputs(printer_client_.snapshot(), cloud_client_.snapshot(),
+                        local_printer_enabled_, source_mode_, selected_serial);
+    auto& local_snapshot = inputs.local;
+    const auto& cloud_snapshot = inputs.cloud;
     if (local_snapshot.local_connected && local_mqtt_handoff_until_tick_.load() != 0) {
       local_mqtt_handoff_until_tick_ = 0;
       ESP_LOGI(kTag, "Local MQTT handoff complete: local MQTT connected");
@@ -427,7 +390,6 @@ void Application::run() {
       local_mqtt_handoff_until_tick_ = 0;
     }
 
-    BambuCloudSnapshot cloud_snapshot = cloud_client_.snapshot();
     const bool hybrid_prefers_cloud =
         source_mode_ == SourceMode::kHybrid &&
         hybrid_prefers_cloud_status(local_snapshot, cloud_snapshot);
@@ -510,7 +472,7 @@ void Application::run() {
         source_mode_ != SourceMode::kCloudOnly && local_printer_enabled_ &&
         local_camera_network_ready &&
         camera_model_has_jpeg && local_snapshot.local_connected && !local_mqtt_handoff_active &&
-        camera_page_active &&
+        camera_page_visible &&  // Keep the session if a swipe is cancelled.
         ui_.screen_power_mode() != ScreenPowerMode::kOff;
     camera_client_.set_enabled(camera_enabled);
     if (ui_.consume_camera_refresh_request()) {
@@ -519,7 +481,9 @@ void Application::run() {
 
     const bool hybrid_local_path_healthy =
         source_mode_ == SourceMode::kHybrid && local_network_ready && local_printer_enabled_ &&
-        local_snapshot.local_connected && hybrid_local_status_supported_now && !hybrid_prefers_cloud;
+        policy::same_printer(selected_serial, local_snapshot.resolved_serial) &&
+        local_can_supply_status(local_snapshot, esp_timer_get_time() / 1000) &&
+        hybrid_local_status_supported_now && !hybrid_prefers_cloud;
     // Keep the cloud session warm in hybrid mode even while the local path is
     // the active status source. Tearing the whole cloud path down (previous
     // behaviour: cloud_network_ready=false) parked the cloud task in the
@@ -547,7 +511,6 @@ void Application::run() {
     cloud_client_.set_live_mqtt_enabled(cloud_live_mqtt_enabled);
     cloud_client_.set_fetch_paused(pause_cloud_fetches);
 
-    cloud_snapshot = cloud_client_.snapshot();
     if (source_mode_ == SourceMode::kCloudOnly) {
       if (last_cloud_print_live_ && cloud_snapshot.non_error_stop) {
         stop_banner_until_tick_ = now_tick + kStopBannerDuration;
@@ -555,105 +518,56 @@ void Application::run() {
         stop_banner_until_tick_ = 0;
       }
     }
-    auto build_merged_snapshot = [&](const PrinterSnapshot& current_local_snapshot,
-                                     const BambuCloudSnapshot& current_cloud_snapshot) {
-      PrinterSnapshot merged =
-          merge_status_sources(current_local_snapshot, local_printer_enabled_, current_cloud_snapshot,
-                               source_mode_, now_ms, wifi_connected, wifi_ip,
-                               config_store_.load_active_printer_profile().serial);
-      merged.setup_ap_active = current_local_snapshot.setup_ap_active;
-      merged.setup_ap_ssid = current_local_snapshot.setup_ap_ssid;
-      merged.setup_ap_password = current_local_snapshot.setup_ap_password;
-      merged.setup_ap_ip = current_local_snapshot.setup_ap_ip;
-      merged.show_stop_banner =
-          merged.non_error_stop && tick_deadline_active(stop_banner_until_tick_, now_tick);
-      merged.preview_page_available = source_mode_ != SourceMode::kLocalOnly;
-      merged.camera_page_available =
-          route_allows_local_jpeg_camera(source_mode_, current_local_snapshot,
-                                         current_cloud_snapshot);
-      return merged;
-    };
-    auto apply_chamber_light_override = [&](PrinterSnapshot* target_snapshot) {
-      if (target_snapshot == nullptr) {
-        return;
-      }
-      if (!chamber_light_override_active_) {
-        return;
-      }
-      if (now_ms >= chamber_light_override_until_ms_) {
-        chamber_light_override_active_ = false;
-        chamber_light_override_until_ms_ = 0;
-        return;
-      }
-      target_snapshot->chamber_light_supported = true;
-      target_snapshot->chamber_light_state_known = true;
-      target_snapshot->chamber_light_on = chamber_light_override_on_;
-    };
-    PrinterSnapshot snapshot = build_merged_snapshot(local_snapshot, cloud_snapshot);
-    apply_chamber_light_override(&snapshot);
+    // A report may have arrived after the loop timestamp. Read the clock
+    // after both snapshots so a new sample cannot appear to be from the future.
+    PrinterSnapshot snapshot = merge_status_sources(inputs, esp_timer_get_time() / 1000,
+                                                     wifi_connected, wifi_ip, status_history_);
+    snapshot.setup_ap_active = local_snapshot.setup_ap_active;
+    snapshot.setup_ap_ssid = local_snapshot.setup_ap_ssid;
+    snapshot.setup_ap_password = local_snapshot.setup_ap_password;
+    snapshot.setup_ap_ip = local_snapshot.setup_ap_ip;
+    snapshot.show_stop_banner = snapshot.non_error_stop &&
+                                tick_deadline_active(stop_banner_until_tick_, now_tick);
+    snapshot.preview_page_available = source_mode_ != SourceMode::kLocalOnly;
+    snapshot.camera_page_available =
+        route_allows_local_jpeg_camera(source_mode_, local_snapshot, cloud_snapshot);
 
-    if (ui_.consume_chamber_light_toggle_request()) {
-      const bool requested_on =
-          !snapshot.chamber_light_state_known || !snapshot.chamber_light_on;
-      bool command_sent = false;
-      const ChamberLightCommandPlan light_plan =
-          chamber_light_command_plan(source_mode_, hybrid_prefers_cloud,
-                                     hybrid_local_status_supported_now, local_network_ready,
-                                     local_printer_enabled_, cloud_network_ready,
-                                     local_snapshot, cloud_snapshot);
-
-      if (light_plan.try_local) {
-        command_sent = printer_client_.set_chamber_light(requested_on, config_store_.load_active_printer_profile().serial);
-        if (command_sent) {
-          mark_chamber_light_state(local_snapshot, requested_on);
-        }
-      }
-      if (!command_sent && light_plan.try_cloud) {
-        command_sent = cloud_client_.set_chamber_light(requested_on, config_store_.load_active_printer_profile().serial);
-        if (command_sent) {
-          mark_chamber_light_state(cloud_snapshot, requested_on);
-        }
-      }
-
-      if (!command_sent) {
-        ESP_LOGW(kTag, "Chamber light toggle failed in %s mode", to_string(source_mode_));
+    if (auto request = ui_.consume_command()) {
+      // Re-read the persisted selection only for a user action. The portal can
+      // switch profiles between a press and this iteration's card refresh.
+      const bool valid = !snapshot.command_pending && request->matches(snapshot) &&
+          policy::same_printer(request->serial, config_store_.load_active_printer_profile().serial);
+      const bool use_local = local_network_ready &&
+          (source_mode_ == SourceMode::kLocalOnly ||
+           (hybrid_local_status_supported_now && !hybrid_prefers_cloud));
+      const bool queued = valid &&
+          ((use_local && printer_client_.queue_command(*request)) ||
+           (cloud_live_mqtt_enabled && cloud_client_.queue_command(*request)));
+      if (!queued) {
+        ESP_LOGW(kTag, "Printer command rejected (target, job or connection changed)");
+        command_error_until = now_ms + 3000;
       } else {
-        chamber_light_override_active_ = true;
-        chamber_light_override_on_ = requested_on;
-        chamber_light_override_until_ms_ = now_ms + kChamberLightOverrideMs;
-        snapshot = build_merged_snapshot(local_snapshot, cloud_snapshot);
-        apply_chamber_light_override(&snapshot);
+        command_error_until = 0;
+        snapshot.command_pending = true;
+        if (request->light) {
+          chamber_light_override_active_ = true;
+          chamber_light_override_on_ = *request->light;
+          chamber_light_override_until_ms_ = now_ms + kChamberLightOverrideMs;
+        }
       }
     }
-
-    if (const PrintCommand requested_print_cmd = ui_.consume_print_command_request();
-        requested_print_cmd != PrintCommand::kNone) {
-      bool command_sent = false;
-      const PrintCommandPlan plan = print_command_plan(
-          source_mode_, hybrid_prefers_cloud, hybrid_local_status_supported_now,
-          local_network_ready, local_printer_enabled_, cloud_network_ready, local_snapshot,
-          cloud_snapshot);
-      if (plan.try_local) {
-        command_sent = printer_client_.set_print_command(requested_print_cmd, config_store_.load_active_printer_profile().serial);
-      }
-      if (!command_sent && plan.try_cloud) {
-        command_sent = cloud_client_.set_print_command(requested_print_cmd, config_store_.load_active_printer_profile().serial);
-      }
-
-      if (!command_sent) {
-        ESP_LOGW(kTag, "Print command %s failed in %s mode", to_string(requested_print_cmd),
-                 to_string(source_mode_));
-      } else {
-        ESP_LOGI(kTag, "Print command %s issued (%s)", to_string(requested_print_cmd),
-                 to_string(source_mode_));
-        // Only a matching printer report may change the displayed lifecycle.
-        snapshot = build_merged_snapshot(local_snapshot, cloud_snapshot);
-      }
+    if (now_ms < command_error_until) snapshot.command_detail = "Command not sent";
+    if (chamber_light_override_active_ && now_ms >= chamber_light_override_until_ms_)
+      chamber_light_override_active_ = false;
+    if (chamber_light_override_active_) {
+      snapshot.chamber_light_supported = snapshot.chamber_light_state_known = true;
+      snapshot.chamber_light_on = chamber_light_override_on_;
     }
 
     const PowerSnapshot power = pmu_manager_.sample();
     if (power.available) {
       snapshot.battery_percent = power.battery_percent;
+      snapshot.battery_percent_known = power.battery_percent_known;
       snapshot.battery_present = power.battery_present;
       snapshot.charging = power.charging;
       snapshot.usb_present = power.usb_present;
@@ -672,20 +586,11 @@ void Application::run() {
         snapshot.camera_detail = "Camera unavailable on this model";
       }
       snapshot.camera_blob.reset();
-      snapshot.camera_width = 0;
-      snapshot.camera_height = 0;
       snapshot.camera_source = FieldSource::kNone;
     } else {
       snapshot.camera_connected = camera_snapshot.connected;
       snapshot.camera_detail = camera_snapshot.detail;
-      snapshot.camera_blob = camera_snapshot.frame_blob;
-      snapshot.camera_width = camera_snapshot.width;
-      snapshot.camera_height = camera_snapshot.height;
-      if (!camera_page_active) {
-        snapshot.camera_blob.reset();
-        snapshot.camera_width = 0;
-        snapshot.camera_height = 0;
-      }
+      snapshot.camera_blob = camera_page_active ? camera_snapshot.frame_blob : nullptr;
     }
 
     // Detect filament stage before resolve_ui_state for animation suppression and wake logic.
@@ -706,45 +611,10 @@ void Application::run() {
                                 portal_access.request_authorized, portal_access.session_active,
                                 portal_access.pin_active, portal_access.pin_code,
                                 portal_access.pin_remaining_s, portal_access.session_remaining_s);
-    ui_.apply_snapshot(snapshot);
-    // Audio-notification edge detection. Runs strictly off the merged
-    // PrinterSnapshot so it sees the same view that the UI does - no double
-    // beeps when cloud and local report the same transition.
-    {
-      const PrintLifecycleState lc = snapshot.lifecycle;
-      const bool has_err = snapshot.has_error;
-      const int err_code = snapshot.print_error_code;
-      const size_t hms_count = snapshot.hms_codes.size();
-      if (audio_state_primed_) {
-        if (lc != audio_last_lifecycle_) {
-          if (lc == PrintLifecycleState::kFinished &&
-              audio_last_lifecycle_ == PrintLifecycleState::kPrinting) {
-            audio_notifier_.play(AudioNotifier::Event::kPrintFinished);
-          } else if (lc == PrintLifecycleState::kPrinting &&
-                     (audio_last_lifecycle_ == PrintLifecycleState::kIdle ||
-                      audio_last_lifecycle_ == PrintLifecycleState::kPreparing ||
-                      audio_last_lifecycle_ == PrintLifecycleState::kUnknown)) {
-            audio_notifier_.play(AudioNotifier::Event::kPrintStarted);
-          } else if (lc == PrintLifecycleState::kPaused &&
-                     audio_last_lifecycle_ == PrintLifecycleState::kPrinting) {
-            audio_notifier_.play(AudioNotifier::Event::kPrintPaused);
-          } else if (lc == PrintLifecycleState::kError &&
-                     audio_last_lifecycle_ != PrintLifecycleState::kError) {
-            audio_notifier_.play(AudioNotifier::Event::kPrintError);
-          }
-        } else if ((has_err && !audio_last_has_error_) ||
-                   (err_code != 0 && err_code != audio_last_print_error_code_)) {
-          audio_notifier_.play(AudioNotifier::Event::kPrintError);
-        } else if (hms_count > audio_last_hms_count_) {
-          audio_notifier_.play(AudioNotifier::Event::kHmsAlert);
-        }
-      }
-      audio_last_lifecycle_ = lc;
-      audio_last_has_error_ = has_err;
-      audio_last_print_error_code_ = err_code;
-      audio_last_hms_count_ = hms_count;
-      audio_state_primed_ = true;
-    }
+    const auto changes = print_events_.observe(snapshot, is_filament, filament_wake_enabled_);
+    if (changes.wake) ui_.request_wake_display();
+    if (changes.sound) audio_notifier_.play(*changes.sound);
+    if (ui_.consume_click()) audio_notifier_.play(AudioNotifier::Event::kClick);
     last_local_print_live_ = local_print_is_live(local_snapshot);
     last_cloud_print_live_ = cloud_print_is_live(cloud_snapshot);
 
@@ -761,20 +631,19 @@ void Application::run() {
     // energy policy to the "during print" timeouts (see update_power_save).
     const bool keep_screen_awake =
         provisioning_active || camera_page_active || page_transition_active;
-    if (filament_wake_enabled_ && is_filament && is_external_spool) {
-      // External-spool filament change needs the user at the printer: wake once.
-      ui_.request_wake_display();
-    }
-    ui_.update_power_save(on_battery, keep_screen_awake, snapshot.print_active);
+    const bool print_active = snapshot.print_active;
+    ui_.apply_snapshot(std::move(snapshot));
+    ui_.update_power_save(on_battery, keep_screen_awake, print_active);
+    ui_.record_internal_free(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
 
     cloud_client_.set_low_power_mode(camera_page_active || page_transition_active ||
                                      (on_battery && ui_.is_low_power_mode_active() &&
-                                      !snapshot.print_active));
+                                      !print_active));
 
     const TickType_t loop_delay =
-        (snapshot.print_active || camera_page_active || page_transition_active ||
+        (print_active || camera_page_active || page_transition_active ||
          !ui_.is_low_power_mode_active())
-            ? pdMS_TO_TICKS(page_transition_active ? 100 : 500)
+            ? pdMS_TO_TICKS(500)
             : pdMS_TO_TICKS(1500);
     last_source_mode_ = source_mode_;
     last_wifi_connected_ = wifi_connected;

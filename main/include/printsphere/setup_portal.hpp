@@ -13,6 +13,7 @@
 #include "printsphere/p1s_camera_client.hpp"
 #include "printsphere/printer_client.hpp"
 #include "printsphere/pmu.hpp"
+#include "printsphere/portal_response.hpp"
 #include "printsphere/wifi_manager.hpp"
 
 namespace printsphere {
@@ -88,7 +89,6 @@ class SetupPortal {
   static esp_err_t handle_debug_log(httpd_req_t* request);
 #endif
   static void ota_url_task(void* context);
-  static void reboot_task(void* context);
   bool schedule_reboot();
   bool is_provisioning_complete() const;
   bool is_lock_required() const;
@@ -114,7 +114,7 @@ class SetupPortal {
   std::atomic<bool> ota_in_progress_{false};
   mutable std::recursive_mutex access_mutex_{};
   // OTA URL state (protected by ota_url_mutex_)
-  enum class OtaUrlState { kIdle, kDownloading, kDone, kRestartRequired, kFailed };
+  using OtaUrlState = portal::OtaUrlState;
   struct OtaUrlStatus {
     OtaUrlState state = OtaUrlState::kIdle;
     int progress_percent = 0;

@@ -225,6 +225,20 @@
         gap: 14px;
       }
 
+      .install-row[hidden] {
+        display: none;
+      }
+
+      input[type="file"] {
+        max-width: 100%;
+      }
+
+      .download {
+        color: var(--accent-dark);
+        font-weight: 650;
+        overflow-wrap: anywhere;
+      }
+
       esp-web-install-button {
         --esp-tools-button-color: var(--accent);
         --esp-tools-button-text-color: #ffffff;
@@ -430,7 +444,7 @@
             <p class="brand-subtitle">USB setup for new devices</p>
           </div>
         </div>
-        <a class="repo-link" href="https://github.com/cptkirki/PrintSphere">GitHub repository</a>
+        <a class="repo-link" href="https://github.com/cptkirki/PrintSphere/releases/tag/v1.8.0">v1.8.0 release notes</a>
       </header>
 
       <main>
@@ -438,8 +452,8 @@
           <div class="tool">
             <h1 id="page-title">Factory Flash</h1>
             <p class="lead">
-              Prepare a new PrintSphere device directly from your browser. Connect it with a
-              USB data cable, choose the firmware, then start the install.
+              Connect your new PrintSphere with a USB data cable and select your display.
+              To keep existing settings, use the <a href="#ota-title">OTA update</a>.
             </p>
 
             <div class="field">
@@ -454,7 +468,7 @@
               </div>
               <div class="fact">
                 <span>Version</span>
-                <strong id="firmware-version">v1.7.9</strong>
+                <strong id="firmware-version">v1.8.0</strong>
               </div>
               <div class="fact">
                 <span>Flash offset</span>
@@ -462,15 +476,20 @@
               </div>
             </div>
 
-            <p class="note" id="firmware-note"></p>
-            <p class="note warning" id="beta-warning" hidden>
-              Beta versions are newer, but they are meant for testing and may not be as reliable
-              as the stable version.
-            </p>
+            <p class="note warning">Factory flashing erases all device settings.</p>
+            <div id="local-image" hidden>
+              <p class="note">Download <a class="download" id="full-download"></a> from GitHub,
+                then select the downloaded file below.</p>
+              <div class="field">
+                <label for="full-file">Factory image</label>
+                <input id="full-file" type="file" accept=".bin" aria-describedby="firmware-note">
+              </div>
+            </div>
+            <p class="note" id="firmware-note" role="status"></p>
 
-            <div class="install-row">
+            <div class="install-row" id="install-row" hidden>
               <esp-web-install-button id="install-button">
-                <button class="primary-button" slot="activate" type="button">
+                <button class="primary-button" slot="activate" type="button" disabled>
                   Install selected firmware
                 </button>
                 <span slot="unsupported">Use Chrome or Edge on a desktop browser.</span>
@@ -486,8 +505,8 @@
               alt="PrintSphere circular display device"
             >
             <div class="caption">
-              <strong id="caption-version">Stable v1.7.9</strong>
-              <span id="caption-path">release/initial/printsphere_full.bin</span>
+              <strong id="caption-version">Stable v1.8.0</strong>
+              <span id="caption-path"></span>
             </div>
           </aside>
         </section>
@@ -510,8 +529,9 @@
         <section class="ota-panel" aria-labelledby="ota-title">
           <div>
             <h2 id="ota-title">OTA Update — keep your configuration</h2>
-            <p>For an existing PrintSphere, open its Web Config page and use the matching OTA image. This updates the inactive firmware slot and retains Wi-Fi, printer and display settings.</p>
-            <p class="note warning" id="ota-note">Select the same hardware variant that is installed on your device.</p>
+            <p>Open the updater to prefill the URL for your selected display.
+              You can also download the OTA file and upload it in Web Config.</p>
+            <a class="download" id="ota-download"></a>
           </div>
           <div class="ota-actions">
             <div class="field ota-address">
@@ -525,55 +545,40 @@
     </div>
 
     <script>
+      const release = "v1.8.0";
+      const downloads = `https://github.com/cptkirki/PrintSphere/releases/download/${release}/`;
       const firmwares = [
         {
-          label: "Stable v1.7.9 (1.75 AMOLED)",
-          channel: "Stable",
-          version: "v1.7.9",
-          path: "../release/initial/printsphere_full.bin",
-          displayPath: "release/initial/printsphere_full.bin",
-          otaUrl: "https://github.com/cptkirki/PrintSphere/blob/main/release/ota/printsphere_ota.bin",
-          note: "Factory flash erases device data before installing v1.7.9. Keep the USB cable connected after the flash: the Wi-Fi picker appears automatically, so the setup hotspot is only needed as a fallback.",
+          label: "1.75 AMOLED",
+          version: release,
+          folder: "../release/",
+          sha256: "e40bf470a484005d0da5e091f982e5df10447c8a4c4f8019fdf3c53a68a4ac68",
         },
         {
-          label: 'Stable v1.7.9 (2.8" LCD)',
-          channel: "Stable",
-          version: "v1.7.9-2.8C",
-          path: "../release/2.8c/initial/printsphere_full.bin",
-          displayPath: "release/2.8c/initial/printsphere_full.bin",
-          otaUrl: "https://github.com/cptkirki/PrintSphere/blob/main/release/2.8c/ota/printsphere_ota.bin",
-          note: 'Factory flash image for the ESP32-S3-Touch-LCD-2.8C hardware variant on v1.7.9. Keep the USB cable connected after the flash: the Wi-Fi picker appears automatically, so the setup hotspot is only needed as a fallback.',
+          label: '2.8C LCD',
+          version: `${release}-2.8c`,
+          folder: "../release/2.8c/",
+          sha256: "425e5cbeaa49c654cea39869d4678e4acddf3187c1105c1e7064f681aa188059",
         },
       ];
 
       const select = document.querySelector("#firmware-select");
       const installButton = document.querySelector("#install-button");
-      const channel = document.querySelector("#firmware-channel");
       const version = document.querySelector("#firmware-version");
       const note = document.querySelector("#firmware-note");
-      const betaWarning = document.querySelector("#beta-warning");
+      const localImage = document.querySelector("#local-image");
+      const fileInput = document.querySelector("#full-file");
+      const fullDownload = document.querySelector("#full-download");
+      const installRow = document.querySelector("#install-row");
       const captionVersion = document.querySelector("#caption-version");
       const captionPath = document.querySelector("#caption-path");
-      const otaNote = document.querySelector("#ota-note");
+      const otaDownload = document.querySelector("#ota-download");
       const otaDeviceAddress = document.querySelector("#ota-device-address");
       const otaOpenButton = document.querySelector("#ota-open-button");
-      let manifestUrl = null;
+      let manifestUrl, imageUrl;
+      let selection = 0;
 
-      function appendOptionGroup(label, entries) {
-        const group = document.createElement("optgroup");
-        group.label = label;
-        entries.forEach((firmware) => {
-          const option = document.createElement("option");
-          option.value = String(firmwares.indexOf(firmware));
-          option.textContent = firmware.label;
-          group.append(option);
-        });
-        select.append(group);
-      }
-
-      function manifestFor(firmware) {
-        const imageUrl = new URL(firmware.path, window.location.href).href;
-
+      function manifestFor(firmware, imageUrl) {
         return {
           name: "PrintSphere",
           version: firmware.version,
@@ -589,43 +594,62 @@
         };
       }
 
-      function setManifest(firmware) {
-        if (manifestUrl) {
-          URL.revokeObjectURL(manifestUrl);
-        }
-
-        const manifest = JSON.stringify(manifestFor(firmware));
-        const blob = new Blob([manifest], { type: "application/json" });
-        manifestUrl = URL.createObjectURL(blob);
-        installButton.setAttribute("manifest", manifestUrl);
-      }
-
-      function updateSelection() {
-        const firmware = firmwares[Number(select.value)] || firmwares[0];
-        channel.textContent = firmware.channel;
+      async function updateSelection(file) {
+        const request = ++selection;
+        const firmware = firmwares[select.selectedIndex];
+        const fullName = `printsphere_full-${firmware.version}.bin`;
+        const otaName = `printsphere_ota-${firmware.version}.bin`;
+        installRow.hidden = true;
+        installButton.removeAttribute("manifest");
+        if (manifestUrl) URL.revokeObjectURL(manifestUrl);
+        if (imageUrl) URL.revokeObjectURL(imageUrl);
         version.textContent = firmware.version;
-        note.textContent = firmware.note;
-        betaWarning.hidden = firmware.channel !== "Beta";
-        captionVersion.textContent = `${firmware.channel} ${firmware.version}`;
-        captionPath.textContent = firmware.displayPath;
-        otaNote.textContent = `Open the updater, then flash the matching ${firmware.version} OTA image. Your configuration is retained.`;
-        otaOpenButton.dataset.otaUrl = firmware.otaUrl;
-        setManifest(firmware);
+        captionVersion.textContent = `Stable ${firmware.version}`;
+        captionPath.textContent = fullName;
+        fullDownload.textContent = fullName;
+        fullDownload.href = downloads + fullName;
+        otaDownload.textContent = otaName;
+        otaDownload.href = downloads + otaName;
+        note.textContent = "Checking the factory image…";
+        localImage.hidden = !file;
+
+        // Pages can serve a versioned archive directly. GitHub release downloads
+        // may block cross-origin fetches, so also accept the matching local file.
+        try {
+          if (!file) {
+            const response = await fetch(firmware.folder + "initial/archive/" + fullName);
+            if (!response.ok) throw new Error("Missing archive");
+            file = await response.blob();
+          }
+          if (file.size > 16 * 1024 * 1024) throw new Error("Oversized image");
+          const hash = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+          if (request !== selection) return;
+          const digest = Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("");
+          if (digest !== firmware.sha256) throw new Error("Wrong image");
+          imageUrl = URL.createObjectURL(file);
+          const manifest = JSON.stringify(manifestFor(firmware, imageUrl));
+          manifestUrl = URL.createObjectURL(new Blob([manifest], { type: "application/json" }));
+          installButton.setAttribute("manifest", manifestUrl);
+          installRow.hidden = false;
+          note.textContent = `Verified ${firmware.version} for ${firmware.label}.`;
+        } catch {
+          if (request !== selection) return;
+          localImage.hidden = false;
+          note.textContent = file ? `This file does not match ${fullName}.` : "";
+        }
       }
 
-      appendOptionGroup(
-        "Stable release",
-        firmwares.filter((firmware) => firmware.channel === "Stable"),
-      );
-      appendOptionGroup(
-        "Newer beta builds",
-        firmwares.filter((firmware) => firmware.channel === "Beta"),
-      );
-      select.value = "0";
-
+      firmwares.forEach(firmware => select.add(new Option(firmware.label)));
+      select.selectedIndex = 0;
       updateSelection();
-      customElements.whenDefined("esp-web-install-button").then(updateSelection);
-      select.addEventListener("change", updateSelection);
+      customElements.whenDefined("esp-web-install-button").then(() => {
+        installButton.querySelector("button").disabled = false;
+      });
+      select.addEventListener("change", () => {
+        fileInput.value = "";
+        updateSelection();
+      });
+      fileInput.addEventListener("change", () => updateSelection(fileInput.files[0]));
       otaOpenButton.addEventListener("click", () => {
         const address = otaDeviceAddress.value.trim()
           .replace(/^https?:\/\//i, "")
@@ -634,7 +658,7 @@
           otaDeviceAddress.focus();
           return;
         }
-        const otaUrl = otaOpenButton.dataset.otaUrl;
+        const otaUrl = otaDownload.href;
         window.open(`http://${address}/?ota_url=${encodeURIComponent(otaUrl)}`, "_blank", "noopener");
       });
     </script>

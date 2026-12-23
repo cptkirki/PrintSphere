@@ -10,6 +10,23 @@ set(PROJECT_VER "${PRINTSPHERE_RELEASE_VERSION}")
 set(PRINTSPHERE_HW_VARIANT "lcd_2_8c" CACHE STRING
     "PrintSphere hardware variant: lcd_2_8c or amoled_1_75")
 set_property(CACHE PRINTSPHERE_HW_VARIANT PROPERTY STRINGS "lcd_2_8c" "amoled_1_75")
+option(PRINTSPHERE_AMOLED_PIN_SPI_CORE "Pin AMOLED SPI ISR and application to the LVGL core" ON)
+option(PRINTSPHERE_AMOLED_ASYNC_TE "Test the AMOLED async full-frame TE pipeline" OFF)
+if(PRINTSPHERE_AMOLED_ASYNC_TE)
+    if(NOT PRINTSPHERE_HW_VARIANT STREQUAL "amoled_1_75")
+        message(FATAL_ERROR "Async TE requires the amoled_1_75 hardware variant")
+    endif()
+    string(APPEND PRINTSPHERE_RELEASE_VERSION "-te-async")
+    set(PROJECT_VER "${PRINTSPHERE_RELEASE_VERSION}")
+endif()
+option(PRINTSPHERE_AMOLED_SPI_TRACE "Trace the AMOLED display's SPI calls in /api/health" OFF)
+if(PRINTSPHERE_AMOLED_SPI_TRACE)
+    if(NOT PRINTSPHERE_HW_VARIANT STREQUAL "amoled_1_75")
+        message(FATAL_ERROR "AMOLED SPI tracing requires the amoled_1_75 hardware variant")
+    endif()
+    string(APPEND PRINTSPHERE_RELEASE_VERSION "-spi-diag")
+    set(PROJECT_VER "${PRINTSPHERE_RELEASE_VERSION}")
+endif()
 
 if(PRINTSPHERE_HW_VARIANT STREQUAL "lcd_2_8c")
     set(PRINTSPHERE_HW_VARIANT_LABEL "2.8C")
@@ -35,17 +52,41 @@ if(NOT DEFINED SDKCONFIG)
     set(SDKCONFIG "${CMAKE_BINARY_DIR}/sdkconfig" CACHE FILEPATH "Board-specific sdkconfig")
 endif()
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
+
+# Some SDK distributions have a readable HEAD but no usable submodule
+# worktrees. If IDF's dirty check failed, identify the actual SDK revision
+# explicitly and mark the unavailable worktree check in the app descriptor.
+idf_build_get_property(PS_SDK_DESC IDF_VER)
+if(PS_SDK_DESC MATCHES "NOTFOUND$" OR PS_SDK_DESC STREQUAL "")
+    execute_process(COMMAND git -C "$ENV{IDF_PATH}" rev-parse --short=10 HEAD
+                    OUTPUT_VARIABLE PS_SDK_REV OUTPUT_STRIP_TRAILING_WHITESPACE
+                    COMMAND_ERROR_IS_FATAL ANY)
+    if(NOT PS_SDK_REV MATCHES "^[0-9a-f]+$")
+        message(FATAL_ERROR "Cannot determine ESP-IDF revision")
+    endif()
+    set(PS_SDK_DESC "v${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}.${IDF_VERSION_PATCH}-g${PS_SDK_REV}-unchecked")
+    message(WARNING "ESP-IDF worktree check unavailable. Using ${PS_SDK_DESC}.")
+    idf_build_get_property(PS_DEFS COMPILE_DEFINITIONS)
+    list(FILTER PS_DEFS EXCLUDE REGEX "^IDF_VER=")
+    list(APPEND PS_DEFS "IDF_VER=\"${PS_SDK_DESC}\"")
+    idf_build_set_property(COMPILE_DEFINITIONS "${PS_DEFS}")
+    idf_build_set_property(IDF_VER "${PS_SDK_DESC}")
+endif()
+# Selecting a board must never rewrite the other board's pinned dependency set.
+set(PS_PATCH_DIR "${CMAKE_SOURCE_DIR}/tools/patches")
+set(PS_LOCK "${CMAKE_BINARY_DIR}/dependencies.lock")
+configure_file("${PS_PATCH_DIR}/dependencies.${PRINTSPHERE_HW_VARIANT}.lock" "${PS_LOCK}" COPYONLY)
+idf_build_set_property(DEPENDENCIES_LOCK "${PS_LOCK}")
 if(PRINTSPHERE_HW_VARIANT STREQUAL "lcd_2_8c")
     set(PRINTSPHERE_PROJECT_ID "printsphere_2_8c_p2")
 else()
     set(PRINTSPHERE_PROJECT_ID "printsphere_1_75_p2")
 endif()
 project(${PRINTSPHERE_PROJECT_ID})
-if(CONFIG_LV_USE_FREERTOS_TASK_NOTIFY OR CONFIG_FREERTOS_TASK_NOTIFICATION_ARRAY_ENTRIES LESS 2)
+if(NOT CONFIG_FREERTOS_HZ EQUAL 1000 OR CONFIG_LV_USE_FREERTOS_TASK_NOTIFY)
     message(FATAL_ERROR
-        "Unsafe display synchronization in cached sdkconfig: disable "
-        "CONFIG_LV_USE_FREERTOS_TASK_NOTIFY and set "
-        "CONFIG_FREERTOS_TASK_NOTIFICATION_ARRAY_ENTRIES=2.")
+        "Set CONFIG_FREERTOS_HZ=1000 in the board sdkconfig, disable "
+        "CONFIG_LV_USE_FREERTOS_TASK_NOTIFY.")
 endif()
 if(CONFIG_MBEDTLS_DEBUG AND NOT PRINTSPHERE_RELEASE_VERSION MATCHES "[-_]debug")
     message(FATAL_ERROR
@@ -53,17 +94,58 @@ if(CONFIG_MBEDTLS_DEBUG AND NOT PRINTSPHERE_RELEASE_VERSION MATCHES "[-_]debug")
         "(Component config > mbedTLS > Enable mbedTLS debugging). "
         "Tracing is only allowed for an explicitly named -debug/_debug version.")
 endif()
-if(NOT "${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}.${IDF_VERSION_PATCH}" STREQUAL "5.5.4")
-    message(FATAL_ERROR "PrintSphere requires tested ESP-IDF v5.5.4")
+if(NOT "${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}.${IDF_VERSION_PATCH}" STREQUAL "5.5.5")
+    message(FATAL_ERROR "PrintSphere requires tested ESP-IDF v5.5.5")
 endif()
 
-# Managed components are available after project(). Fail the build if the
-# required display safety patch cannot be applied to the pinned dependency.
+# Only the selected sources are replaced. Keep the original component
+# targets, private includes and unmodified managed directories.
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tools/patches/apply_adapter_patches.py"
-    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" RESULT_VARIABLE PRINTSPHERE_PATCH_RESULT)
-if(NOT PRINTSPHERE_PATCH_RESULT EQUAL 0)
-    message(FATAL_ERROR "Required LVGL adapter safety patch failed")
+function(printsphere_patch_component kind component patch)
+    idf_component_get_property(root ${component} COMPONENT_DIR)
+    idf_component_get_property(lib ${component} COMPONENT_LIB)
+    set(output "${CMAKE_BINARY_DIR}/patched_${kind}")
+    set(patcher "${PS_PATCH_DIR}/apply_adapter_patches.py")
+    set(command "${Python3_EXECUTABLE}" "${patcher}" --root "${root}" --output "${output}")
+    if(kind STREQUAL "mqtt")
+        list(APPEND command --mqtt)
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${patcher}" "${PS_PATCH_DIR}/${patch}")
+    execute_process(COMMAND ${command} COMMAND_ERROR_IS_FATAL ANY)
+    get_target_property(sources ${lib} SOURCES)
+    foreach(src IN LISTS ARGN)
+        if(NOT "${root}/${src}" IN_LIST sources)
+            message(FATAL_ERROR "Unexpected ${component} source layout: ${src}")
+        endif()
+        get_filename_component(name "${src}" NAME)
+        list(REMOVE_ITEM sources "${root}/${src}")
+        list(APPEND sources "${output}/${name}")
+    endforeach()
+    set_property(TARGET ${lib} PROPERTY SOURCES "${sources}")
+    add_custom_target(printsphere_verify_${kind} COMMAND ${command} --verify VERBATIM)
+    add_dependencies(${lib} printsphere_verify_${kind})
+endfunction()
+
+printsphere_patch_component(adapter espressif__esp_lvgl_adapter lvgl-0.8.0_1-fixes.patch
+    src/adapter/esp_lv_adapter.c src/display/bridge/v9/lvgl_bridge_v9.c src/display/display_te_sync.c)
+printsphere_patch_component(mqtt espressif__mqtt mqtt-1.0.0-psram.patch mqtt_client.c lib/mqtt_msg.c)
+idf_component_get_property(PS_ADAPTER_LIB espressif__esp_lvgl_adapter COMPONENT_LIB)
+if(PRINTSPHERE_HW_VARIANT STREQUAL "amoled_1_75")
+    # Move the TE path's byte swap from the PSRAM frame to the existing DMA
+    # copy. Keep both halves of this contract on the same build condition.
+    if(NOT CONFIG_LV_COLOR_DEPTH EQUAL 16)
+        message(FATAL_ERROR "AMOLED DMA staging requires RGB565")
+    endif()
+    idf_component_get_property(PS_BSP_LIB ${PRINTSPHERE_BSP_COMPONENT} COMPONENT_LIB)
+    target_compile_definitions(${PS_ADAPTER_LIB} PRIVATE PRINTSPHERE_HW_VARIANT_AMOLED_1_75=1)
+    if(PRINTSPHERE_AMOLED_ASYNC_TE)
+        # Async TE already converts RGB565 while merging the staging image.
+        target_compile_definitions(${PS_ADAPTER_LIB} PRIVATE PRINTSPHERE_AMOLED_ASYNC_TE=1)
+        target_compile_definitions(${PS_BSP_LIB} PUBLIC PRINTSPHERE_AMOLED_ASYNC_TE=1)
+    else()
+        target_compile_definitions(${PS_ADAPTER_LIB} PRIVATE PRINTSPHERE_AMOLED_STAGE_RGB565_SWAP=1)
+        target_compile_definitions(${PS_BSP_LIB} PRIVATE PRINTSPHERE_AMOLED_STAGE_RGB565_SWAP=1)
+    endif()
 endif()
 
 # Work around an Xtensa GCC ICE seen in ESP-IDF 5.5.2 while compiling
@@ -79,39 +161,23 @@ if(ESP_LCD_DIR AND ESP_LCD_LIB)
     )
 endif()
 
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
-set(RELEASE_INITIAL_FLASH_DIR "${PRINTSPHERE_RELEASE_ROOT}/initial")
-set(RELEASE_INITIAL_FLASH_IMAGE "${RELEASE_INITIAL_FLASH_DIR}/printsphere_full.bin")
-set(RELEASE_INITIAL_FLASH_VERSIONED_IMAGE
-    "${RELEASE_INITIAL_FLASH_DIR}/archive/printsphere_full-${PRINTSPHERE_RELEASE_VERSION_SUFFIX}.bin")
-set(RELEASE_OTA_DIR "${PRINTSPHERE_RELEASE_ROOT}/ota")
-set(RELEASE_OTA_IMAGE "${RELEASE_OTA_DIR}/printsphere_ota.bin")
-set(RELEASE_OTA_VERSIONED_IMAGE
-    "${RELEASE_OTA_DIR}/archive/printsphere_ota-${PRINTSPHERE_RELEASE_VERSION_SUFFIX}.bin")
-set(RELEASE_INITIAL_FLASH_PACKAGER "${CMAKE_SOURCE_DIR}/tools/package_initial_flash.py")
-# Error lookup TSV is embedded directly into the app binary via EMBED_TXTFILES
-# in main/CMakeLists.txt — no SPIFFS partition needed.
-
-add_custom_target(
-    release_initial_flash
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${RELEASE_INITIAL_FLASH_DIR}"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${RELEASE_OTA_DIR}"
-    COMMAND ${Python3_EXECUTABLE} "${RELEASE_INITIAL_FLASH_PACKAGER}"
-            --build-dir "${CMAKE_BINARY_DIR}"
-            --release-root "${PRINTSPHERE_RELEASE_ROOT}"
-            --output "${RELEASE_INITIAL_FLASH_IMAGE}"
-            --ota-output "${RELEASE_OTA_IMAGE}"
+# Bind the generated app and its flash inputs to this build, before packaging.
+set(PS_PACKAGER "${CMAKE_SOURCE_DIR}/tools/package_initial_flash.py")
+set(PS_MANIFEST "${CMAKE_BINARY_DIR}/firmware-inputs.json")
+add_custom_command(OUTPUT "${PS_MANIFEST}"
+    COMMAND "${Python3_EXECUTABLE}" "${PS_PACKAGER}" --capture-build
+            --build-dir "${CMAKE_BINARY_DIR}" --board "${PRINTSPHERE_HW_VARIANT}"
             --version "${PRINTSPHERE_RELEASE_VERSION_SUFFIX}"
-    BYPRODUCTS
-            "${RELEASE_INITIAL_FLASH_IMAGE}"
-            "${RELEASE_INITIAL_FLASH_VERSIONED_IMAGE}"
-            "${RELEASE_OTA_IMAGE}"
-            "${RELEASE_OTA_VERSIONED_IMAGE}"
-    DEPENDS
-            app
-            bootloader
-            "${CMAKE_BINARY_DIR}/flasher_args.json"
-            "${RELEASE_INITIAL_FLASH_PACKAGER}"
+            --idf-version "${IDF_VERSION_MAJOR}.${IDF_VERSION_MINOR}.${IDF_VERSION_PATCH}"
+    DEPENDS "${CMAKE_BINARY_DIR}/.bin_timestamp" "${CMAKE_BINARY_DIR}/flasher_args.json"
+            "${PS_LOCK}" "${PS_PACKAGER}"
+    VERBATIM)
+add_custom_target(printsphere_capture ALL DEPENDS "${PS_MANIFEST}")
+add_dependencies(printsphere_capture gen_project_binary bootloader partition_table_bin blank_ota_data)
+add_custom_target(release_initial_flash
+    COMMAND "${Python3_EXECUTABLE}" "${PS_PACKAGER}"
+            --build-dir "${CMAKE_BINARY_DIR}" --release-root "${PRINTSPHERE_RELEASE_ROOT}"
+            --board "${PRINTSPHERE_HW_VARIANT}" --version "${PRINTSPHERE_RELEASE_VERSION_SUFFIX}"
+    DEPENDS app printsphere_capture
     COMMENT "Packaging ${PRINTSPHERE_HW_VARIANT_LABEL} release images"
-    VERBATIM
-)
+    VERBATIM)

@@ -4,10 +4,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <vector>
 
 #include "esp_err.h"
-#include "esp_jpeg_dec.h"
 #include "esp_tls.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -21,9 +19,7 @@ struct P1sCameraSnapshot {
   bool enabled = false;
   bool connected = false;
   std::string detail = "Live camera off";
-  std::shared_ptr<std::vector<uint8_t>> frame_blob;
-  uint16_t width = 0;
-  uint16_t height = 0;
+  CameraFramePtr frame_blob;
 };
 
 class P1sCameraClient {
@@ -50,17 +46,13 @@ class P1sCameraClient {
   void set_snapshot(P1sCameraSnapshot snapshot);
   void set_status_snapshot(bool configured, bool enabled, bool connected, const char* detail);
   void set_frame_snapshot(bool configured, bool enabled, bool connected, const char* detail,
-                          std::shared_ptr<std::vector<uint8_t>> frame_blob, uint16_t width,
-                          uint16_t height);
+                          CameraFramePtr frame_blob);
   PrinterModel observed_model() const;
   std::string observed_rtsp_url() const;
   bool observed_signature_required() const;
   bool has_cached_frame() const;
   static bool read_exact(esp_tls_t* tls, void* buffer, size_t length);
   static bool write_all(esp_tls_t* tls, const void* buffer, size_t length);
-  static bool decode_frame_rgb565(const std::shared_ptr<std::vector<uint8_t>>& jpeg_blob,
-                                  std::shared_ptr<std::vector<uint8_t>>* out_blob, uint16_t* out_width,
-                                  uint16_t* out_height);
 
   mutable std::mutex mutex_{};
   P1sCameraSnapshot snapshot_{};

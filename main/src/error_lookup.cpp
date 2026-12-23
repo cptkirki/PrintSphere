@@ -1,7 +1,6 @@
 #include "printsphere/error_lookup.hpp"
 
 #include <cstdio>
-#include <cstring>
 #include <mutex>
 #include <string_view>
 
@@ -121,8 +120,13 @@ std::string resolve_primary_hms_detail(const std::vector<uint64_t>& hms_codes, i
   return format_generic_hms_count_detail(hms_count);
 }
 
-bool ensure_storage_ready_locked() {
-  return &error_lookup_tsv_end[0] > &error_lookup_tsv_start[0];
+std::string_view lookup_data() {
+  std::string_view data(error_lookup_tsv_start, error_lookup_tsv_end - error_lookup_tsv_start);
+  // EMBED_TXTFILES appends a NUL. Some earlier exports also have a UTF-8 BOM.
+  constexpr std::string_view bom = "\xEF\xBB\xBF";
+  if (data.substr(0, bom.size()) == bom) data.remove_prefix(bom.size());
+  if (!data.empty() && data.back() == '\0') data.remove_suffix(1);
+  return data;
 }
 
 ParsedLookupLine parse_lookup_line(std::string_view line) {
@@ -131,22 +135,31 @@ ParsedLookupLine parse_lookup_line(std::string_view line) {
     return parsed;
   }
 
-  const auto tab1 = line.find('\t');
-  if (tab1 == std::string_view::npos) return parsed;
-  const auto tab2 = line.find('\t', tab1 + 1);
-  if (tab2 == std::string_view::npos) return parsed;
+  if (line[0] != 'E' && line[0] != 'H') return parsed;
+  const size_t code_size = line[0] == 'E' ? 8 : 16;
+  const size_t tab2 = 2 + code_size;
+  if (line.size() <= tab2 || line[1] != '\t' || line[tab2] != '\t') return parsed;
   const auto tab3 = line.find('\t', tab2 + 1);
-  if (tab3 == std::string_view::npos) return parsed;
-
-  std::string_view domain_field = line.substr(0, tab1);
-  if (domain_field.empty()) return parsed;
+  if (tab3 == std::string_view::npos || tab3 + 1 == line.size()) return parsed;
 
   parsed.valid = true;
-  parsed.domain = domain_field[0];
-  parsed.code = line.substr(tab1 + 1, tab2 - tab1 - 1);
+  parsed.domain = line[0];
+  parsed.code = line.substr(2, code_size);
   parsed.models = line.substr(tab2 + 1, tab3 - tab2 - 1);
   parsed.message = line.substr(tab3 + 1);
   return parsed;
+}
+
+ParsedLookupLine next_lookup_entry(std::string_view& data) {
+  while (!data.empty()) {
+    const auto newline = data.find('\n');
+    auto line = data.substr(0, newline);
+    data.remove_prefix(line.size() + (newline != std::string_view::npos));
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    auto entry = parse_lookup_line(line);
+    if (entry.valid) return entry;
+  }
+  return {};
 }
 
 bool model_list_matches(std::string_view models, std::string_view model_token) {
@@ -171,37 +184,16 @@ bool model_list_matches(std::string_view models, std::string_view model_token) {
 }
 
 std::string lookup_error_text_uncached(ErrorLookupDomain domain, uint64_t code, PrinterModel model) {
-  if (code == 0 || !ensure_storage_ready_locked()) {
-    return {};
-  }
-
   const char target_domain = lookup_domain_marker(domain);
   const std::string target_code = format_lookup_code(domain, code);
   const std::string_view model_token = to_string(model);
 
-  std::string default_message;
-  std::string matched_message;
-  std::string fallback_message;
-
-  const char* cursor = error_lookup_tsv_start;
-  const char* const end = error_lookup_tsv_end;
-
-  while (cursor < end) {
-    const char* line_end = static_cast<const char*>(std::memchr(cursor, '\n', end - cursor));
-    if (line_end == nullptr) {
-      line_end = end;
-    }
-    std::string_view line(cursor, line_end - cursor);
-    cursor = line_end + 1;
-
-    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
-      line.remove_suffix(1);
-    }
-
-    ParsedLookupLine entry = parse_lookup_line(line);
-    if (!entry.valid) {
-      continue;
-    }
+  std::string_view default_message;
+  std::string_view fallback_message;
+  auto data = lookup_data();
+  while (!data.empty()) {
+    const auto entry = next_lookup_entry(data);
+    if (!entry.valid) break;
     if (entry.domain < target_domain) {
       continue;
     }
@@ -218,34 +210,28 @@ std::string lookup_error_text_uncached(ErrorLookupDomain domain, uint64_t code, 
     }
 
     if (fallback_message.empty()) {
-      fallback_message.assign(entry.message);
+      fallback_message = entry.message;
     }
     if (entry.models.empty() || entry.models == "-") {
       if (default_message.empty()) {
-        default_message.assign(entry.message);
+        default_message = entry.message;
       }
       continue;
     }
     if (model_list_matches(entry.models, model_token)) {
-      matched_message.assign(entry.message);
-      break;
+      return std::string(entry.message);
     }
   }
 
-  if (!matched_message.empty()) {
-    return matched_message;
-  }
-  if (!default_message.empty()) {
-    return default_message;
-  }
-  return fallback_message;
+  return std::string(default_message.empty() ? fallback_message : default_message);
 }
 
 }  // namespace
 
 bool initialize_error_lookup_storage() {
   std::lock_guard<std::mutex> lock(g_lookup_mutex);
-  const bool ready = ensure_storage_ready_locked();
+  auto data = lookup_data();
+  const bool ready = next_lookup_entry(data).valid;
   if (ready) {
     ESP_LOGI(kTag, "Embedded error lookup ready (%u bytes)",
              static_cast<unsigned int>(error_lookup_tsv_end - error_lookup_tsv_start));
@@ -254,7 +240,8 @@ bool initialize_error_lookup_storage() {
 }
 
 std::string lookup_error_text(ErrorLookupDomain domain, uint64_t code, PrinterModel model) {
-  if (code == 0) {
+  if (code == 0 || (domain != ErrorLookupDomain::kDeviceHms &&
+      (domain != ErrorLookupDomain::kPrintError || code > UINT32_MAX))) {
     return {};
   }
 

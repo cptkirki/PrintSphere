@@ -7,8 +7,8 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <utility>
-#include <vector>
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -26,17 +26,9 @@ constexpr char kTag[] = "printsphere.camera";
 constexpr uint16_t kCameraPort = 6000;
 constexpr size_t kFrameHeaderBytes = 16;
 constexpr size_t kMaxFrameBytes = 256U * 1024U;
-constexpr size_t kImagePersistentReserveBytes = 20U * 1024U;
 constexpr int64_t kAutoRefreshIntervalUs = 1500000;
 constexpr int64_t kTlsReadDeadlineUs = 4000000;
 constexpr int64_t kTlsWriteDeadlineUs = 2000000;
-constexpr uint16_t kTargetWidth = 400;
-constexpr uint16_t kTargetHeight = 224;
-
-bool has_frame_data(const std::shared_ptr<std::vector<uint8_t>>& frame_blob) {
-  return frame_blob && !frame_blob->empty();
-}
-
 uint32_t little_u32(const uint8_t* data) {
   return static_cast<uint32_t>(data[0]) | (static_cast<uint32_t>(data[1]) << 8) |
          (static_cast<uint32_t>(data[2]) << 16) | (static_cast<uint32_t>(data[3]) << 24);
@@ -100,18 +92,6 @@ void log_ptr_diag(const char* context, const void* ptr, size_t bytes) {
            static_cast<unsigned>(bytes),
            static_cast<unsigned>(allocated_size(ptr)),
            ram_region(ptr));
-  log_heap_diag(context);
-}
-
-void log_blob_diag(const char* context, const std::shared_ptr<std::vector<uint8_t>>& blob) {
-  const void* data = blob && !blob->empty() ? blob->data() : nullptr;
-  ESP_LOGV(kTag,
-           "[RAM] %s: size=%u capacity=%u alloc=%u ram=%s data=%p",
-           context != nullptr ? context : "-",
-           static_cast<unsigned>(blob ? blob->size() : 0U),
-           static_cast<unsigned>(blob ? blob->capacity() : 0U),
-           static_cast<unsigned>(allocated_size(data)),
-           ram_region(data), data);
   log_heap_diag(context);
 }
 
@@ -212,15 +192,12 @@ void P1sCameraClient::set_status_snapshot(bool configured, bool enabled, bool co
 
 void P1sCameraClient::set_frame_snapshot(bool configured, bool enabled, bool connected,
                                          const char* detail,
-                                         std::shared_ptr<std::vector<uint8_t>> frame_blob,
-                                         uint16_t width, uint16_t height) {
+                                         CameraFramePtr frame_blob) {
   const std::string next_detail = detail != nullptr ? detail : "";
-  const void* next_blob = frame_blob.get();
   std::lock_guard<std::mutex> lock(mutex_);
   if (snapshot_.configured == configured && snapshot_.enabled == enabled &&
       snapshot_.connected == connected && snapshot_.detail == next_detail &&
-      snapshot_.frame_blob.get() == next_blob && snapshot_.width == width &&
-      snapshot_.height == height) {
+      snapshot_.frame_blob == frame_blob) {
     return;
   }
   snapshot_.configured = configured;
@@ -228,13 +205,11 @@ void P1sCameraClient::set_frame_snapshot(bool configured, bool enabled, bool con
   snapshot_.connected = connected;
   snapshot_.detail = next_detail;
   snapshot_.frame_blob = std::move(frame_blob);
-  snapshot_.width = width;
-  snapshot_.height = height;
 }
 
 bool P1sCameraClient::has_cached_frame() const {
   std::lock_guard<std::mutex> lock(mutex_);
-  return has_frame_data(snapshot_.frame_blob);
+  return snapshot_.frame_blob != nullptr;
 }
 
 bool P1sCameraClient::read_exact(esp_tls_t* tls, void* buffer, size_t length) {
@@ -313,80 +288,6 @@ void P1sCameraClient::disconnect() {
   }
 }
 
-bool P1sCameraClient::decode_frame_rgb565(const std::shared_ptr<std::vector<uint8_t>>& jpeg_blob,
-                                          std::shared_ptr<std::vector<uint8_t>>* out_blob,
-                                          uint16_t* out_width, uint16_t* out_height) {
-  if (!jpeg_blob || jpeg_blob->empty() || out_blob == nullptr || out_width == nullptr ||
-      out_height == nullptr) {
-    return false;
-  }
-
-  jpeg_dec_config_t config = DEFAULT_JPEG_DEC_CONFIG();
-  config.output_type = JPEG_PIXEL_FORMAT_RGB565_LE;
-  config.scale.width = kTargetWidth;
-  config.scale.height = kTargetHeight;
-
-  jpeg_dec_handle_t decoder = nullptr;
-  jpeg_dec_io_t io = {};
-  jpeg_dec_header_info_t header = {};
-
-  if (jpeg_dec_open(&config, &decoder) != JPEG_ERR_OK || decoder == nullptr) {
-    ESP_LOGW(kTag, "JPEG decoder open failed");
-    return false;
-  }
-
-  io.inbuf = const_cast<uint8_t*>(jpeg_blob->data());
-  io.inbuf_len = static_cast<int>(jpeg_blob->size());
-
-  bool ok = false;
-  void* aligned_out = nullptr;
-  do {
-    if (jpeg_dec_parse_header(decoder, &io, &header) != JPEG_ERR_OK) {
-      ESP_LOGW(kTag, "JPEG header parse failed");
-      break;
-    }
-
-    int out_len = 0;
-    if (jpeg_dec_get_outbuf_len(decoder, &out_len) != JPEG_ERR_OK || out_len <= 0) {
-      ESP_LOGW(kTag, "JPEG output length query failed");
-      break;
-    }
-
-    aligned_out = jpeg_calloc_align(static_cast<size_t>(out_len), 16);
-    if (aligned_out == nullptr) {
-      ESP_LOGW(kTag, "JPEG aligned buffer allocation failed");
-      log_heap_diag("camera jpeg aligned allocation failed");
-      break;
-    }
-    log_ptr_diag("camera jpeg aligned decode buffer", aligned_out,
-                 static_cast<size_t>(out_len));
-
-    io.outbuf = static_cast<uint8_t*>(aligned_out);
-    if (jpeg_dec_process(decoder, &io) != JPEG_ERR_OK) {
-      ESP_LOGW(kTag, "JPEG decode failed");
-      break;
-    }
-
-    auto decoded = std::make_shared<std::vector<uint8_t>>();
-    decoded->reserve(std::max(static_cast<size_t>(out_len), kImagePersistentReserveBytes));
-    decoded->resize(static_cast<size_t>(out_len));
-    std::memcpy(decoded->data(), aligned_out, static_cast<size_t>(out_len));
-    log_blob_diag("camera rgb565 decoded buffer", decoded);
-    *out_blob = std::move(decoded);
-    *out_width = config.scale.width > 0U ? config.scale.width : header.width;
-    *out_height = config.scale.height > 0U ? config.scale.height : header.height;
-    ok = true;
-  } while (false);
-
-  if (aligned_out != nullptr) {
-    jpeg_free_align(aligned_out);
-  }
-  if (decoder != nullptr) {
-    jpeg_dec_close(decoder);
-  }
-  return ok;
-}
-
 bool P1sCameraClient::fetch_frame_once(const PrinterConnection& connection) {
   if (!connection.is_ready()) {
     return false;
@@ -426,34 +327,32 @@ bool P1sCameraClient::fetch_frame_once(const PrinterConnection& connection) {
       return false;
     }
 
-    auto jpeg_frame = std::make_shared<std::vector<uint8_t>>();
-    jpeg_frame->reserve(std::max(static_cast<size_t>(frame_size), kImagePersistentReserveBytes));
-    jpeg_frame->resize(frame_size);
-    if (!read_exact(tls_, jpeg_frame->data(), jpeg_frame->size())) {
+    std::unique_ptr<uint8_t[]> jpeg_frame(new (std::nothrow) uint8_t[frame_size]);
+    if (!jpeg_frame) {
+      ESP_LOGW(kTag, "Camera JPEG input allocation failed");
+      disconnect();
+      return false;
+    }
+    if (!read_exact(tls_, jpeg_frame.get(), frame_size)) {
       ESP_LOGW(kTag, "Camera frame body read failed");
       disconnect();
       return false;
     }
-    log_blob_diag("camera jpeg frame buffer", jpeg_frame);
+    log_ptr_diag("camera jpeg frame buffer", jpeg_frame.get(), frame_size);
 
     if (!enabled_.load()) {
       ESP_LOGD(kTag, "Camera disabled before decode, dropping received frame");
       return false;
     }
 
-    if ((*jpeg_frame)[0] != 0xFFU || (*jpeg_frame)[1] != 0xD8U ||
-        (*jpeg_frame)[jpeg_frame->size() - 2] != 0xFFU ||
-        (*jpeg_frame)[jpeg_frame->size() - 1] != 0xD9U) {
+    if (jpeg_frame[0] != 0xFFU || jpeg_frame[1] != 0xD8U ||
+        jpeg_frame[frame_size - 2] != 0xFFU || jpeg_frame[frame_size - 1] != 0xD9U) {
       ESP_LOGW(kTag, "Camera frame is not a complete JPEG");
       continue;
     }
 
-    std::shared_ptr<std::vector<uint8_t>> rgb565_frame;
-    uint16_t width = 0;
-    uint16_t height = 0;
-    if (!decode_frame_rgb565(jpeg_frame, &rgb565_frame, &width, &height)) {
-      continue;
-    }
+    auto rgb565_frame = decode_camera_frame(jpeg_frame.get(), frame_size);
+    if (!rgb565_frame) continue;
 
     if (!enabled_.load() || reconfigure_requested_.load()) {
       ESP_LOGD(kTag, "Camera disabled after decode, dropping frame");
@@ -465,9 +364,9 @@ bool P1sCameraClient::fetch_frame_once(const PrinterConnection& connection) {
         desired_connection_.host != connection.host ||
         desired_connection_.access_code != connection.access_code) return false;
     set_frame_snapshot(true, enabled_.load(), true, "Camera image updated",
-                       std::move(rgb565_frame), width, height);
-    ESP_LOGI(kTag, "Camera snapshot decoded: %ux%u RGB565", static_cast<unsigned>(width),
-             static_cast<unsigned>(height));
+                       std::move(rgb565_frame));
+    ESP_LOGI(kTag, "Camera snapshot decoded: %ux%u RGB565",
+             unsigned(CameraFrame::kWidth), unsigned(CameraFrame::kHeight));
     log_heap_diag("camera after snapshot publish");
     return true;
   }
@@ -533,14 +432,13 @@ void P1sCameraClient::task_loop() {
         detail = "RTSP live view not supported yet on this model";
       }
 
-      set_frame_snapshot(true, true, false, detail.c_str(), nullptr, 0, 0);
+      set_frame_snapshot(true, true, false, detail.c_str(), nullptr);
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
     }
     if (!jpeg_camera) {
       disconnect();
-      set_frame_snapshot(true, true, false, "Live camera not available on this model", nullptr, 0,
-                         0);
+      set_frame_snapshot(true, true, false, "Live camera not available on this model", nullptr);
       vTaskDelay(pdMS_TO_TICKS(1000));
       continue;
     }

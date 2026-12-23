@@ -9,7 +9,10 @@ CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y
 CONFIG_SPIRAM_RODATA=y
 CONFIG_SPIRAM_XIP_FROM_PSRAM=y
-CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384
+# Prefer PSRAM for status snapshots, network payloads and larger UI allocations.
+# Leave small objects and explicitly internal DMA/RTOS allocations in fast RAM.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
 CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=98304
 # Move WiFi/LWIP buffers to PSRAM to free internal DMA-capable RAM for display SPI
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
@@ -50,10 +53,8 @@ CONFIG_FREERTOS_HZ=1000
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 CONFIG_LV_OS_FREERTOS=y
-# Adapter wakeups and draw completion must not share task notification index 0.
-# LVGL uses its semaphore-based synchronization; SPI completion uses index 1.
+# Keep LVGL on semaphores. The v9 adapter now owns its flush semaphores.
 # CONFIG_LV_USE_FREERTOS_TASK_NOTIFY is not set
-CONFIG_FREERTOS_TASK_NOTIFICATION_ARRAY_ENTRIES=2
 CONFIG_ESP_LVGL_ADAPTER_ENABLE_DECODER=y
 CONFIG_LV_USE_CLIB_MALLOC=y
 CONFIG_LV_USE_CLIB_STRING=y

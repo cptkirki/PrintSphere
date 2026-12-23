@@ -171,7 +171,7 @@ esp_err_t ConfigStore::initialize() {
 
   if (err == ESP_OK) {
     ESP_LOGI(kTag, "NVS ready");
-    migrate_legacy_printer_profile();
+    ESP_RETURN_ON_ERROR(migrate_legacy_printer_profile(), kTag, "profile migration failed");
     // Migrate existing devices even when the printer/cloud is currently offline.
     if (!load_portal_provisioned() &&
         (load_cloud_credentials().has_identity() || !load_cloud_access_token().empty() ||
@@ -183,42 +183,41 @@ esp_err_t ConfigStore::initialize() {
   return err;
 }
 
-// One-shot migration: versions ≤ v1.3 stored a single printer connection in
-// flat keys ("prn_host", "prn_serial", "prn_access", "prn_port").  v1.4.1+
-// uses indexed multi-profile keys ("prn_0_ser", "prn_0_host", ...) plus a
-// "prn_count" counter.  Without this migration, users upgrading from v1.3 land
-// on the new firmware with prn_count=0 → the Printers page renders empty and
-// the main loop never connects to their saved printer.
-void ConfigStore::migrate_legacy_printer_profile() {
-  // If new-format profiles already exist, nothing to do.
-  if (load_printer_profile_count() > 0) return;
+// Migrate the original single-printer keys as one record, including the selection.
+// A read, write or verification failure must leave the complete original intact.
+esp_err_t ConfigStore::migrate_legacy_printer_profile() {
+  std::lock_guard<std::recursive_mutex> lock(configuration_mutex_);
+  PrinterProfile old;
+  std::string port;
+  ESP_RETURN_ON_ERROR(read_string("prn_serial", old.serial), kTag, "legacy serial");
+  ESP_RETURN_ON_ERROR(read_string("prn_host", old.host), kTag, "legacy host");
+  ESP_RETURN_ON_ERROR(read_string("prn_access", old.access_code), kTag, "legacy access code");
+  ESP_RETURN_ON_ERROR(read_string("prn_port", port), kTag, "legacy port");
+  if (old.serial.empty() && old.host.empty() && old.access_code.empty() && port.empty()) return ESP_OK;
 
-  const std::string legacy_host = load_string("prn_host");
-  const std::string legacy_serial = load_string("prn_serial");
-  const std::string legacy_access = load_string("prn_access");
-  if (legacy_host.empty() && legacy_serial.empty() && legacy_access.empty()) {
-    return;
+  ProfileSet record;
+  ESP_RETURN_ON_ERROR(load_profiles_record(record), kTag, "read existing profiles");
+  if (record.profiles.empty()) {
+    if (old.serial.empty()) {
+      ESP_LOGW(kTag, "Legacy printer has no serial, retaining original keys");
+      return ESP_OK;
+    }
+    record.profiles.push_back(old);
+    record.active = 0;
+    ESP_RETURN_ON_ERROR(save_profiles_record(record), kTag, "migrate profile");
+    ProfileSet verified;
+    ESP_RETURN_ON_ERROR(load_profiles_record(verified), kTag, "verify profile");
+    if (verified.active != 0 || verified.profiles.size() != 1 ||
+        verified.profiles.front().serial != old.serial || verified.profiles.front().host != old.host ||
+        verified.profiles.front().access_code != old.access_code) return ESP_FAIL;
   }
 
-  ESP_LOGI(kTag, "Migrating legacy printer profile (serial=%s host=%s) to slot 0",
-           legacy_serial.c_str(), legacy_host.c_str());
-
-  PrinterProfile profile;
-  profile.index = 0;
-  profile.serial = legacy_serial;
-  profile.host = legacy_host;
-  profile.access_code = legacy_access;
-  // display_name / model left empty — will be populated from cloud binding
-  // list on first Cloud login.
-  save_printer_profile(profile);
-  save_active_printer_index(0);
-
-  // Clear the legacy keys so we don't re-migrate and so stale values can't
-  // resurrect if the user edits profile 0 later.
-  save_string("prn_host", "");
-  save_string("prn_serial", "");
-  save_string("prn_access", "");
-  save_string("prn_port", "");
+  // Also finish interrupted cleanup on the next boot.
+  if (!old.host.empty()) ESP_RETURN_ON_ERROR(save_string("prn_host", ""), kTag, "clear old host");
+  if (!old.access_code.empty()) ESP_RETURN_ON_ERROR(save_string("prn_access", ""), kTag, "clear old access");
+  if (!old.serial.empty()) ESP_RETURN_ON_ERROR(save_string("prn_serial", ""), kTag, "clear old serial");
+  if (!port.empty()) ESP_RETURN_ON_ERROR(save_string("prn_port", ""), kTag, "clear old port");
+  return ESP_OK;
 }
 
 std::string ConfigStore::load_device_name() const { return kDeviceName; }
@@ -530,20 +529,39 @@ esp_err_t ConfigStore::save_string(const char* key, const std::string& value) co
 }
 
 std::string ConfigStore::load_string(const char* key) const {
+  std::string value;
+  read_string(key, value);
+  return value;
+}
+
+// An absent key has the default empty value. A failed read must never be
+// interpreted as an empty profile list by a read-modify-write operation.
+esp_err_t ConfigStore::read_string(const char* key, std::string& value) const {
   std::lock_guard<std::recursive_mutex> lock(configuration_mutex_);
+  value.clear();
   nvs_handle_t handle = 0;
-  if (nvs_open(kNamespace, NVS_READONLY, &handle) != ESP_OK) return {};
+  esp_err_t err = nvs_open(kNamespace, NVS_READONLY, &handle);
+  if (err == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
+  if (err != ESP_OK) return err;
   size_t required = 0;
-  bool blob = true;
-  esp_err_t err = nvs_get_blob(handle, key, nullptr, &required);
-  if (err != ESP_OK) { blob = false; err = nvs_get_str(handle, key, nullptr, &required); }
-  if (err != ESP_OK || required == 0 || required > 128 * 1024) { nvs_close(handle); return {}; }
-  std::vector<char> buffer(required);
-  err = blob ? nvs_get_blob(handle, key, buffer.data(), &required)
-             : nvs_get_str(handle, key, buffer.data(), &required);
+  err = nvs_get_blob(handle, key, nullptr, &required);
+  // IDF 5.5 can report NOT_FOUND when the same key exists as an NVS string.
+  const bool legacy = err == ESP_ERR_NVS_NOT_FOUND || err == ESP_ERR_NVS_TYPE_MISMATCH;
+  if (legacy) err = nvs_get_str(handle, key, nullptr, &required);
+  if (err != ESP_OK || required == 0 || required > 128 * 1024) {
+    nvs_close(handle);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
+    return err == ESP_OK ? ESP_FAIL : err;
+  }
+  std::string buffer(required, '\0');
+  err = legacy ? nvs_get_str(handle, key, buffer.data(), &required)
+               : nvs_get_blob(handle, key, buffer.data(), &required);
   nvs_close(handle);
-  if (err != ESP_OK || buffer.back() != 0) return {};
-  return std::string(buffer.data(), buffer.size() - 1);
+  if (err != ESP_OK) return err;
+  if (required != buffer.size() || buffer.back() != 0) return ESP_FAIL;
+  buffer.pop_back();
+  value = std::move(buffer);
+  return ESP_OK;
 }
 
 // ---------------------------------------------------------------------------
@@ -563,26 +581,31 @@ uint8_t ConfigStore::load_printer_profile_count() const {
 }
 
 uint8_t ConfigStore::load_active_printer_index() const {
-  std::lock_guard<std::recursive_mutex> lock(configuration_mutex_);
-  const std::string stored = load_string("prn_cfg");
-  if (!stored.empty()) {
-    cJSON* root = cJSON_Parse(stored.c_str());
-    const cJSON* active = cJSON_GetObjectItemCaseSensitive(root, "active");
-    const int index = cJSON_IsNumber(active) ? active->valueint : 0;
-    cJSON_Delete(root);
-    return index >= 0 && index < kMaxPrinterProfiles ? index : 0;
-  }
-  const long index = std::strtol(load_string("prn_active").c_str(), nullptr, 10);
-  return index >= 0 && index < kMaxPrinterProfiles ? index : 0;
+  ProfileSet record;
+  return load_profiles_record(record) == ESP_OK ? record.active : 0;
 }
 
-esp_err_t ConfigStore::save_profiles_record(const std::vector<PrinterProfile>& profiles,
-                                           uint8_t active) const {
+esp_err_t ConfigStore::save_profiles_record(const ProfileSet& record) const {
+  const auto& profiles = record.profiles;
+  const auto active = record.active;
   cJSON* root = cJSON_CreateObject();
   if (!root) return ESP_ERR_NO_MEM;
   cJSON* list = cJSON_AddArrayToObject(root, "profiles");
   bool ok = list && cJSON_AddNumberToObject(root, "active", active);
+  if (!record.excluded_serials.empty()) {
+    auto* excluded = cJSON_AddArrayToObject(root, "excluded");
+    ok = ok && excluded;
+    for (const auto& serial : record.excluded_serials) {
+      auto* item = cJSON_CreateString(serial.c_str());
+      if (!item || !cJSON_AddItemToArray(excluded, item)) {
+        cJSON_Delete(item);
+        ok = false;
+        break;
+      }
+    }
+  }
   for (const auto& profile : profiles) {
+    if (!ok) break;
     cJSON* item = cJSON_CreateObject();
     if (!item) { ok = false; break; }
     if (!cJSON_AddItemToArray(list, item)) { cJSON_Delete(item); ok = false; break; }
@@ -592,6 +615,7 @@ esp_err_t ConfigStore::save_profiles_record(const std::vector<PrinterProfile>& p
         cJSON_AddStringToObject(item, "name", profile.display_name.c_str()) &&
         cJSON_AddStringToObject(item, "model", profile.model.c_str()) &&
         cJSON_AddBoolToObject(item, "cloud", profile.cloud_bound) &&
+        cJSON_AddBoolToObject(item, "lan_disabled", profile.lan_disabled) &&
         cJSON_AddBoolToObject(item, "auto_host", profile.host_from_cloud) &&
         cJSON_AddBoolToObject(item, "auto_access", profile.access_code_from_cloud);
   }
@@ -602,21 +626,44 @@ esp_err_t ConfigStore::save_profiles_record(const std::vector<PrinterProfile>& p
 
 esp_err_t ConfigStore::save_active_printer_index(uint8_t index) const {
   std::lock_guard<std::recursive_mutex> lock(configuration_mutex_);
-  auto profiles = load_printer_profiles();
-  if (index >= profiles.size() && !(index == 0 && profiles.empty())) return ESP_ERR_INVALID_ARG;
-  return save_profiles_record(profiles, index);
+  ProfileSet record;
+  ESP_RETURN_ON_ERROR(load_profiles_record(record), kTag, "read profiles");
+  if (index >= record.profiles.size() && !(index == 0 && record.profiles.empty()))
+    return ESP_ERR_INVALID_ARG;
+  record.active = index;
+  return save_profiles_record(record);
 }
 
-std::vector<PrinterProfile> ConfigStore::load_printer_profiles() const {
+std::vector<PrinterProfile> ConfigStore::load_printer_profiles(uint8_t* active_index) const {
+  ProfileSet record;
+  if (active_index) *active_index = 0;
+  if (load_profiles_record(record) != ESP_OK) return {};
+  if (active_index) *active_index = record.active;
+  return std::move(record.profiles);
+}
+
+esp_err_t ConfigStore::load_profiles_record(ProfileSet& record) const {
   std::lock_guard<std::recursive_mutex> lock(configuration_mutex_);
-  std::vector<PrinterProfile> profiles;
-  const std::string stored = load_string("prn_cfg");
+  auto& profiles = record.profiles;
+  std::string stored;
+  ESP_RETURN_ON_ERROR(read_string("prn_cfg", stored), kTag, "read prn_cfg");
   if (!stored.empty()) {
     cJSON* root = cJSON_Parse(stored.c_str());
     const cJSON* list = cJSON_GetObjectItemCaseSensitive(root, "profiles");
+    const cJSON* active = cJSON_GetObjectItemCaseSensitive(root, "active");
+    const cJSON* excluded = cJSON_GetObjectItemCaseSensitive(root, "excluded");
+    if (!cJSON_IsArray(list) || !cJSON_IsNumber(active) ||
+        cJSON_GetArraySize(list) > kMaxPrinterProfiles || (excluded && !cJSON_IsArray(excluded))) {
+      cJSON_Delete(root);
+      return ESP_FAIL;
+    }
     const cJSON* item = nullptr;
+    cJSON_ArrayForEach(item, excluded) {
+      if (!cJSON_IsString(item)) { cJSON_Delete(root); return ESP_FAIL; }
+      record.excluded_serials.emplace_back(item->valuestring);
+    }
     cJSON_ArrayForEach(item, list) {
-      if (profiles.size() >= kMaxPrinterProfiles) break;
+      if (!cJSON_IsObject(item)) { cJSON_Delete(root); return ESP_FAIL; }
       PrinterProfile profile;
       profile.index = static_cast<uint8_t>(profiles.size());
       profile.serial = record_string(item, "serial");
@@ -625,48 +672,89 @@ std::vector<PrinterProfile> ConfigStore::load_printer_profiles() const {
       profile.display_name = record_string(item, "name");
       profile.model = record_string(item, "model");
       profile.cloud_bound = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(item, "cloud"));
+      profile.lan_disabled = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(item, "lan_disabled"));
       profile.host_from_cloud = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(item, "auto_host"));
       profile.access_code_from_cloud = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(item, "auto_access"));
       profiles.push_back(std::move(profile));
     }
+    if (active->valueint >= 0 && static_cast<size_t>(active->valueint) < profiles.size())
+      record.active = active->valueint;
     cJSON_Delete(root);
-    return profiles;
+    return ESP_OK;
   }
-  const long count = std::strtol(load_string("prn_count").c_str(), nullptr, 10);
-  for (uint8_t i = 0; i < count && i < kMaxPrinterProfiles; ++i) {
+  ESP_RETURN_ON_ERROR(read_string("prn_count", stored), kTag, "read old count");
+  const long count = std::strtol(stored.c_str(), nullptr, 10);
+  if (count < 0 || count > kMaxPrinterProfiles) return ESP_FAIL;
+  for (uint8_t i = 0; i < count; ++i) {
     PrinterProfile profile;
     profile.index = i;
-    profile.serial = load_string(profile_key(i, "ser").c_str());
-    profile.host = load_string(profile_key(i, "host").c_str());
-    profile.access_code = load_string(profile_key(i, "acc").c_str());
-    profile.display_name = load_string(profile_key(i, "name").c_str());
-    profile.model = load_string(profile_key(i, "mdl").c_str());
-    profile.cloud_bound = load_string(profile_key(i, "cld").c_str()) == "1";
+    const auto get = [&](const char* suffix, std::string& dest) {
+      return read_string(profile_key(i, suffix).c_str(), dest);
+    };
+    if (get("ser", profile.serial) || get("host", profile.host) || get("acc", profile.access_code) ||
+        get("name", profile.display_name) || get("mdl", profile.model) || get("cld", stored))
+      return ESP_FAIL;
+    profile.cloud_bound = stored == "1";
     profiles.push_back(std::move(profile));
   }
-  return profiles;
+  ESP_RETURN_ON_ERROR(read_string("prn_active", stored), kTag, "read old selection");
+  const long index = std::strtol(stored.c_str(), nullptr, 10);
+  if (index >= 0 && index < count) record.active = index;
+  return ESP_OK;
 }
 
-esp_err_t ConfigStore::save_printer_profile(const PrinterProfile& profile) const {
+esp_err_t ConfigStore::save_printer_profile(const PrinterProfile& edits, bool activate,
+                                            uint8_t* result_index) const {
+  if (edits.serial.empty()) return ESP_ERR_INVALID_ARG;
   std::lock_guard<std::recursive_mutex> lock(configuration_mutex_);
-  auto profiles = load_printer_profiles();
-  if (profile.index >= kMaxPrinterProfiles || profile.index > profiles.size()) return ESP_ERR_INVALID_ARG;
-  // This entry point saves user edits. Preserve discovery provenance only for
-  // unchanged fields; a different value explicitly overrides discovery.
-  auto saved = profile;
-  saved.host_from_cloud = false;
-  saved.access_code_from_cloud = false;
-  if (profile.index == profiles.size()) profiles.push_back(std::move(saved));
-  else {
-    const auto& previous = profiles[profile.index];
-    if (previous.serial == saved.serial) {
-      saved.host_from_cloud = previous.host_from_cloud && previous.host == saved.host;
-      saved.access_code_from_cloud = previous.access_code_from_cloud &&
-                                     previous.access_code == saved.access_code;
-    }
-    profiles[profile.index] = std::move(saved);
+  ProfileSet record;
+  ESP_RETURN_ON_ERROR(load_profiles_record(record), kTag, "read profiles");
+  auto& profiles = record.profiles;
+  auto it = std::find_if(profiles.begin(), profiles.end(), [&](const auto& profile) {
+    return profile.serial == edits.serial;
+  });
+  if (it == profiles.end()) {
+    if (profiles.size() >= kMaxPrinterProfiles) return ESP_ERR_NO_MEM;
+    profiles.emplace_back();
+    it = profiles.end() - 1;
+    it->index = static_cast<uint8_t>(profiles.size() - 1);
+    it->serial = edits.serial;
+    auto& excluded = record.excluded_serials;
+    excluded.erase(std::remove(excluded.begin(), excluded.end(), edits.serial), excluded.end());
   }
-  return save_profiles_record(profiles, load_active_printer_index());
+  if (!edits.display_name.empty()) it->display_name = edits.display_name;
+  if (!edits.model.empty()) it->model = edits.model;
+  if (edits.cloud_bound) it->cloud_bound = true;
+  if (!edits.host.empty() && edits.host != it->host) {
+    it->host = edits.host;
+    it->host_from_cloud = false;
+    it->lan_disabled = false;
+  }
+  if (!edits.access_code.empty() && edits.access_code != it->access_code) {
+    it->access_code = edits.access_code;
+    it->access_code_from_cloud = false;
+    it->lan_disabled = false;
+  }
+  if (activate) record.active = it->index;
+  ESP_RETURN_ON_ERROR(save_profiles_record(record), kTag, "save profile and selection");
+  if (result_index) *result_index = it->index;
+  return ESP_OK;
+}
+
+esp_err_t ConfigStore::set_lan_discovery(uint8_t index, bool enabled) const {
+  std::lock_guard<std::recursive_mutex> lock(configuration_mutex_);
+  ProfileSet record;
+  ESP_RETURN_ON_ERROR(load_profiles_record(record), kTag, "read profiles");
+  if (index >= record.profiles.size()) return ESP_ERR_NOT_FOUND;
+  auto& profile = record.profiles[index];
+  profile.lan_disabled = !enabled;
+  if (!enabled) {
+    profile.host.clear();
+    profile.access_code.clear();
+  }
+  profile.host_from_cloud = enabled && !profile.host.empty();
+  profile.access_code_from_cloud = enabled && !profile.access_code.empty();
+  return save_profiles_record(record);
 }
 
 esp_err_t ConfigStore::sync_cloud_printer_profiles(
@@ -676,10 +764,14 @@ esp_err_t ConfigStore::sync_cloud_printer_profiles(
   if (!owner.has_identity() || owner.email != current.email || owner.region != current.region)
     return ESP_ERR_INVALID_STATE;
 
-  auto profiles = load_printer_profiles();
+  ProfileSet record;
+  ESP_RETURN_ON_ERROR(load_profiles_record(record), kTag, "read profiles");
+  auto& profiles = record.profiles;
   bool changed = false;
   for (const auto& device : discovered) {
-    if (device.serial.empty()) continue;
+    const auto& excluded = record.excluded_serials;
+    if (device.serial.empty() ||
+        std::find(excluded.begin(), excluded.end(), device.serial) != excluded.end()) continue;
     auto found = std::find_if(profiles.begin(), profiles.end(), [&](const auto& profile) {
       return profile.serial == device.serial;
     });
@@ -701,13 +793,13 @@ esp_err_t ConfigStore::sync_cloud_printer_profiles(
       continue;
     }
     // Refresh discovered values, while preserving explicit local overrides.
-    if ((found->host.empty() || found->host_from_cloud) && !device.host.empty() &&
+    if (!found->lan_disabled && (found->host.empty() || found->host_from_cloud) && !device.host.empty() &&
         found->host != device.host) {
       found->host = device.host;
       found->host_from_cloud = true;
       changed = true;
     }
-    if ((found->access_code.empty() || found->access_code_from_cloud) &&
+    if (!found->lan_disabled && (found->access_code.empty() || found->access_code_from_cloud) &&
         !device.access_code.empty() && found->access_code != device.access_code) {
       found->access_code = device.access_code;
       found->access_code_from_cloud = true;
@@ -723,25 +815,27 @@ esp_err_t ConfigStore::sync_cloud_printer_profiles(
       changed = true;
     }
   }
-  return changed ? save_profiles_record(profiles, load_active_printer_index()) : ESP_OK;
+  return changed ? save_profiles_record(record) : ESP_OK;
 }
 
 esp_err_t ConfigStore::delete_printer_profile(uint8_t index) const {
   std::lock_guard<std::recursive_mutex> lock(configuration_mutex_);
-  auto profiles = load_printer_profiles();
+  ProfileSet record;
+  ESP_RETURN_ON_ERROR(load_profiles_record(record), kTag, "read profiles");
+  auto& profiles = record.profiles;
   if (index >= profiles.size()) return ESP_ERR_NOT_FOUND;
-  const uint8_t active = load_active_printer_index();
+  const uint8_t active = record.active;
+  if (profiles[index].cloud_bound) record.excluded_serials.push_back(profiles[index].serial);
   profiles.erase(profiles.begin() + index);
   for (uint8_t i = 0; i < profiles.size(); ++i) profiles[i].index = i;
-  const uint8_t new_active = active == index ? 0 : (active > index ? active - 1 : active);
-  return save_profiles_record(profiles, new_active);
+  record.active = active == index ? 0 : (active > index ? active - 1 : active);
+  return save_profiles_record(record);
 }
 
 PrinterProfile ConfigStore::load_active_printer_profile() const {
-  std::lock_guard<std::recursive_mutex> lock(configuration_mutex_);
-  const auto profiles = load_printer_profiles();
-  const uint8_t index = load_active_printer_index();
-  return index < profiles.size() ? profiles[index] : PrinterProfile{};
+  ProfileSet record;
+  if (load_profiles_record(record) != ESP_OK || record.profiles.empty()) return {};
+  return std::move(record.profiles[record.active]);
 }
 
 // ---------------------------------------------------------------------------

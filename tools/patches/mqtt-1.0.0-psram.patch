@@ -1,0 +1,175 @@
+--- a/mqtt_client.c
++++ b/mqtt_client.c
+@@ -4,6 +4,7 @@
+ #include "esp_err.h"
+ #include "esp_log.h"
+ #include "esp_heap_caps.h"
++#include "freertos/idf_additions.h"
+ #include "esp_transport.h"
+ #include "mqtt_client.h"
+ #include "mqtt_client_priv.h"
+@@ -432,7 +433,8 @@
+     }
+ 
+     free(client->mqtt_state.in_buffer);
+-    client->mqtt_state.in_buffer = (uint8_t *)malloc(buffer_size);
++    client->mqtt_state.in_buffer = heap_caps_malloc_prefer(buffer_size, 2,
++                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+     ESP_MEM_CHECK(TAG, client->mqtt_state.in_buffer, goto _mqtt_set_config_failed);
+     client->mqtt_state.in_buffer_length = buffer_size;
+ 
+@@ -925,8 +927,9 @@
+     if (client == NULL) {
+         return ESP_ERR_INVALID_ARG;
+     }
+-    if (client->run) {
+-        esp_mqtt_client_stop(client);
++    // A transport setup failure can clear run while the worker still owns the client.
++    if (client->task_handle && esp_mqtt_client_stop(client) != ESP_OK) {
++        return ESP_FAIL;
+     }
+     esp_mqtt_destroy_config(client);
+     if (client->transport_list) {
+@@ -1652,12 +1655,12 @@
+     esp_mqtt_client_handle_t client = (esp_mqtt_client_handle_t) pv;
+     uint64_t last_retransmit = 0;
+     outbox_tick_t msg_tick = 0;
+-    client->run = true;
+-
+-    client->state = MQTT_STATE_INIT;
+-    xEventGroupClearBits(client->status_bits, STOPPED_BIT);
+-    while (client->run) {
++    while (true) {
+         MQTT_API_LOCK(client);
++        if (!client->run) {
++            MQTT_API_UNLOCK(client);
++            break;
++        }
+         run_event_loop(client);
+         // delete long pending messages
+         mqtt_delete_expired_messages(client);
+@@ -1839,7 +1842,11 @@
+     client->state = MQTT_STATE_DISCONNECTED;
+     xEventGroupSetBits(client->status_bits, STOPPED_BIT);
+ 
+-    vTaskDelete(NULL);
++    // The owner reclaims this WithCaps stack. Self-deletion would need a
++    // temporary cleanup task precisely when the internal heap is low.
++    for (;;) {
++        vTaskSuspend(NULL);
++    }
+ }
+ 
+ esp_err_t esp_mqtt_client_start(esp_mqtt_client_handle_t client)
+@@ -1849,25 +1856,45 @@
+         return ESP_ERR_INVALID_ARG;
+     }
+     MQTT_API_LOCK(client);
+-    if (client->state != MQTT_STATE_INIT && client->state != MQTT_STATE_DISCONNECTED) {
++    if (client->task_handle ||
++            (client->state != MQTT_STATE_INIT && client->state != MQTT_STATE_DISCONNECTED)) {
+         ESP_LOGE(TAG, "Client has started");
+         MQTT_API_UNLOCK(client);
+         return ESP_FAIL;
+     }
++    // Publish the start under the same lock used by stop, even if the
++    // creator immediately stops the client before its worker gets CPU time.
++    client->run = true;
++    client->state = MQTT_STATE_INIT;
++    xEventGroupClearBits(client->status_bits, STOPPED_BIT);
++#if MQTT_CORE_SELECTION_ENABLED
++    const BaseType_t core = MQTT_TASK_CORE;
++#else
++    const BaseType_t core = tskNO_AFFINITY;
++#endif
++    const unsigned stack = client->config->task_stack;
++    BaseType_t created = pdFAIL;
++#if CONFIG_IDF_TARGET_ESP32S3 && CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM && \
++    CONFIG_SPIRAM_XIP_FROM_PSRAM && CONFIG_SPIRAM_FETCH_INSTRUCTIONS && CONFIG_SPIRAM_RODATA
++    created = xTaskCreatePinnedToCoreWithCaps(esp_mqtt_task, "mqtt_task", stack, client,
++              client->config->task_prio, &client->task_handle, core, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++#endif
++    const bool external = created == pdPASS;
++    if (!external) {
++        created = xTaskCreatePinnedToCoreWithCaps(esp_mqtt_task, "mqtt_task", stack, client,
++                  client->config->task_prio, &client->task_handle, core, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++    }
+     esp_err_t err = ESP_OK;
+-#if MQTT_CORE_SELECTION_ENABLED
+-    ESP_LOGD(TAG, "Core selection enabled on %u", MQTT_TASK_CORE);
+-    if (xTaskCreatePinnedToCore(esp_mqtt_task, "mqtt_task", client->config->task_stack, client, client->config->task_prio, &client->task_handle, MQTT_TASK_CORE) != pdTRUE) {
+-        ESP_LOGE(TAG, "Error create mqtt task");
+-        err = ESP_FAIL;
+-    }
+-#else
+-    ESP_LOGD(TAG, "Core selection disabled");
+-    if (xTaskCreate(esp_mqtt_task, "mqtt_task", client->config->task_stack, client, client->config->task_prio, &client->task_handle) != pdTRUE) {
+-        ESP_LOGE(TAG, "Error create mqtt task");
+-        err = ESP_FAIL;
+-    }
+-#endif
++    if (created != pdPASS) {
++        client->run = false;
++        client->task_handle = NULL;
++        ESP_LOGE(TAG, "MQTT task allocation failed: stack=%u internal_largest=%u psram_largest=%u", stack,
++                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
++                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
++        err = ESP_ERR_NO_MEM;
++    } else {
++        ESP_LOGI(TAG, "MQTT task started: stack=%u (%s)", stack, external ? "PSRAM" : "internal");
++    }
+     MQTT_API_UNLOCK(client);
+     return err;
+ }
+@@ -1931,7 +1958,8 @@
+         return ESP_ERR_INVALID_ARG;
+     }
+     MQTT_API_LOCK(client);
+-    if (client->run) {
++    if (client->task_handle) {
++        TaskHandle_t task = client->task_handle;
+         /* A running client cannot be stopped from the MQTT task/event handler */
+         TaskHandle_t running_task = xTaskGetCurrentTaskHandle();
+         if (running_task == client->task_handle) {
+@@ -1941,7 +1969,7 @@
+         }
+ 
+         // Only send the disconnect message if the client is connected
+-        if (client->state == MQTT_STATE_CONNECTED) {
++        if (client->run && client->state == MQTT_STATE_CONNECTED) {
+             send_disconnect_msg(client);
+         }
+ 
+@@ -1949,6 +1977,12 @@
+         client->state = MQTT_STATE_DISCONNECTED;
+         MQTT_API_UNLOCK(client);
+         xEventGroupWaitBits(client->status_bits, STOPPED_BIT, false, true, portMAX_DELAY);
++        MQTT_API_LOCK(client);
++        if (client->task_handle == task) {
++            vTaskDeleteWithCaps(task);
++            client->task_handle = NULL;
++        }
++        MQTT_API_UNLOCK(client);
+         return ESP_OK;
+     } else {
+         ESP_LOGW(TAG, "Client asked to stop, but was not started");
+--- a/mqtt_msg.c
++++ b/mqtt_msg.c
+@@ -31,6 +31,7 @@
+ #include <string.h>
+ #include "mqtt_client.h"
+ #include "mqtt_msg.h"
++#include "esp_heap_caps.h"
+ #include "mqtt_config.h"
+ #include "platform.h"
+ 
+@@ -619,7 +620,8 @@
+ esp_err_t mqtt_msg_buffer_init(mqtt_connection_t *connection, int buffer_size)
+ {
+     memset(&connection->outbound_message, 0, sizeof(mqtt_message_t));
+-    connection->buffer = (uint8_t *)calloc(buffer_size, sizeof(uint8_t));
++    connection->buffer = heap_caps_calloc_prefer(buffer_size, sizeof(uint8_t), 2,
++                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT, MALLOC_CAP_DEFAULT);
+     if (!connection->buffer) {
+         return ESP_ERR_NO_MEM;
+     }

@@ -96,7 +96,7 @@ esp_err_t PmuManager::initialize() {
   return ESP_OK;
 }
 
-PowerSnapshot PmuManager::sample() const {
+PowerSnapshot PmuManager::read_hardware() const {
   PowerSnapshot snapshot;
   if (!initialized_) {
     return snapshot;
@@ -109,7 +109,7 @@ PowerSnapshot PmuManager::sample() const {
   snapshot.temperature_c = s_pmu.getTemperature();
 
   if (snapshot.battery_present) {
-    snapshot.battery_percent = static_cast<uint8_t>(s_pmu.getBatteryPercent());
+    snapshot.set_percent(s_pmu.getBatteryPercent());
   }
 
   return snapshot;
@@ -274,6 +274,9 @@ esp_err_t PmuManager::initialize() {
   };
   if (adc_cali_create_scheme_curve_fitting(&cali_config, &s_adc_cali_handle) == ESP_OK) {
     s_adc_cali_enabled = true;
+  } else {
+    ESP_LOGW(kTag, "Battery ADC calibration unavailable, disabling voltage estimates");
+    return ESP_OK;
   }
 
   initialized_ = true;
@@ -281,7 +284,7 @@ esp_err_t PmuManager::initialize() {
   return ESP_OK;
 }
 
-PowerSnapshot PmuManager::sample() const {
+PowerSnapshot PmuManager::read_hardware() const {
   PowerSnapshot snapshot;
   if (!initialized_ || s_adc_handle == nullptr) {
     return snapshot;
@@ -298,7 +301,7 @@ PowerSnapshot PmuManager::sample() const {
       return snapshot;
     }
   } else {
-    millivolts = raw;
+    return snapshot;
   }
 
   const float battery_voltage =
@@ -311,8 +314,7 @@ PowerSnapshot PmuManager::sample() const {
   snapshot.usb_present = stable_state == kSenseUsbArtifact;
   snapshot.charging = false;
   snapshot.temperature_c = 0.0f;
-  snapshot.battery_percent =
-      snapshot.battery_present ? battery_percent_from_voltage(battery_voltage) : 0;
+  if (snapshot.battery_present) snapshot.set_percent(battery_percent_from_voltage(battery_voltage));
   maybe_log_power_diag(raw, millivolts, battery_voltage, stable_state, inst_state, snapshot);
 
   return snapshot;

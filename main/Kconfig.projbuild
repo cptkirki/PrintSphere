@@ -1,5 +1,12 @@
 menu "PrintSphere"
 
+    config PRINTSPHERE_NTP_SERVER
+        string "Time server hostname or IP address"
+        default "pool.ntp.org"
+        help
+            Use a reachable LAN NTP server for offline installations.
+            TLS clients still wait for a valid system clock.
+
     config PRINTSPHERE_EXPERIMENTAL_PRINT_CONTROL
         bool "Enable experimental print control buttons (Pause/Resume/Stop)"
         default n

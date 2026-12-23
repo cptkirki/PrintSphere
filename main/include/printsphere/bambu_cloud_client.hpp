@@ -16,86 +16,15 @@
 #include "freertos/task.h"
 #include "mqtt_client.h"
 #include "printsphere/config_store.hpp"
+#include "printsphere/mqtt_fragments.hpp"
 #include "printsphere/mqtt_telemetry.hpp"
-#include "printsphere/printer_state.hpp"
+#include "printsphere/mqtt_retry.hpp"
+#include "printsphere/cloud_snapshot.hpp"
+#include "printsphere/printer_report.hpp"
 
 struct cJSON;
 
 namespace printsphere {
-
-enum class CloudSetupStage : uint8_t {
-  kIdle,
-  kLoggingIn,
-  kEmailCodeRequired,
-  kTfaRequired,
-  kCodeSubmitted,
-  kBindingPrinter,
-  kConnectingMqtt,
-  kConnected,
-  kFailed,
-};
-
-const char* to_string(CloudSetupStage stage);
-
-struct BambuCloudSnapshot {
-  bool command_pending = false;
-  std::string command_detail;
-  int http_status = 0;
-  std::string http_failure;
-  uint32_t operation_id = 0;
-  bool configured = false;
-  bool connected = false;
-  bool session_connected = false;
-  bool printer_online = false;
-  uint64_t last_update_ms = 0;
-  PrinterModel model = PrinterModel::kUnknown;
-  SourceCapabilities capabilities{};
-  CloudSetupStage setup_stage = CloudSetupStage::kIdle;
-  std::string detail = "Cloud login not configured";
-  std::string preview_url;
-  std::shared_ptr<std::vector<uint8_t>> preview_blob;
-  std::string preview_title;
-  std::string resolved_serial;
-  std::string raw_status;
-  std::string raw_stage;
-  std::string stage;
-  float progress_percent = 0.0f;
-  bool progress_is_download_related = false;
-  float nozzle_temp_c = 0.0f;
-  uint64_t nozzle_temp_last_update_ms = 0;
-  float bed_temp_c = 0.0f;
-  uint64_t bed_temp_last_update_ms = 0;
-  float chamber_temp_c = 0.0f;
-  uint64_t chamber_temp_last_update_ms = 0;
-  float secondary_nozzle_temp_c = 0.0f;
-  uint64_t secondary_nozzle_temp_last_update_ms = 0;
-  int active_nozzle_index = -1;  // -1 = single nozzle, 0 = right, 1 = left (H2D)
-  bool chamber_light_supported = false;
-  bool chamber_light_state_known = false;
-  bool chamber_light_on = false;
-  bool chamber_light_pending = false;
-  uint64_t chamber_light_pending_since_ms = 0;
-  bool non_error_stop = false;
-  uint32_t remaining_seconds = 0;
-  uint16_t current_layer = 0;
-  uint16_t total_layers = 0;
-  // Slicer estimates from the most recent task descriptor; 0 when unknown.
-  float estimated_filament_weight_g = 0.0f;
-  float estimated_filament_length_mm = 0.0f;
-  int print_error_code = 0;
-  int hw_switch_state = -1;
-  int tray_now = -1;
-  int tray_tar = -1;
-  int ams_status_main = -1;
-  std::shared_ptr<const AmsSnapshot> ams;
-  std::vector<uint64_t> hms_codes;
-  uint16_t hms_alert_count = 0;
-  uint64_t live_data_last_update_ms = 0;
-  PrintLifecycleState lifecycle = PrintLifecycleState::kUnknown;
-  bool has_error = false;
-  bool verification_required = false;
-  bool tfa_required = false;
-};
 
 struct CloudDeviceInfo {
   std::string serial;
@@ -108,52 +37,16 @@ class BambuCloudClient {
  public:
   BambuCloudClient() = default;
 
-  struct CloudLiveRuntimeState {
+  struct CloudLiveRuntimeState : ReportState {
     bool configured = false;
     bool connected = false;
     uint64_t last_update_ms = 0;
-    uint64_t live_data_last_update_ms = 0;
     PrinterModel model = PrinterModel::kUnknown;
     SourceCapabilities capabilities{};
     CloudSetupStage setup_stage = CloudSetupStage::kIdle;
-    PrintLifecycleState lifecycle = PrintLifecycleState::kUnknown;
-    float progress_percent = 0.0f;
-    bool progress_is_download_related = false;
-    float nozzle_temp_c = 0.0f;
-    uint64_t nozzle_temp_last_update_ms = 0;
-    float bed_temp_c = 0.0f;
-    uint64_t bed_temp_last_update_ms = 0;
-    float chamber_temp_c = 0.0f;
-    uint64_t chamber_temp_last_update_ms = 0;
-    float secondary_nozzle_temp_c = 0.0f;
-    uint64_t secondary_nozzle_temp_last_update_ms = 0;
-    int active_nozzle_index = -1;  // -1 = single nozzle, 0 = right, 1 = left (H2D)
-    bool chamber_light_supported = false;
-    bool chamber_light_state_known = false;
-    bool chamber_light_on = false;
-    bool chamber_light_pending = false;
-    uint64_t chamber_light_pending_since_ms = 0;
-    bool non_error_stop = false;
-    uint32_t remaining_seconds = 0;
-    uint16_t current_layer = 0;
-    uint16_t total_layers = 0;
-    int print_error_code = 0;
-    int hw_switch_state = -1;
-    int tray_now = -1;
-    int tray_tar = -1;
-    int ams_status_main = -1;
-    std::shared_ptr<AmsSnapshot> ams;
-    std::vector<uint64_t> hms_codes;
-    uint16_t hms_alert_count = 0;
-    bool has_error = false;
     std::array<char, 96> detail{};
-    std::array<char, 96> job_name{};
     std::array<char, 24> resolved_serial{};
-    std::array<char, 16> raw_status{};
-    std::array<char, 32> raw_stage{};
-    std::array<char, 32> stage{};
   };
-
   struct CloudRestRuntimeState {
     int http_status = 0;
     std::string http_failure;
@@ -169,7 +62,7 @@ class BambuCloudClient {
     bool chamber_light_supported = false;
     std::array<char, 96> detail{};
     std::array<char, 24> resolved_serial{};
-    std::string preview_url{};
+    bool has_preview_url = false;
     std::shared_ptr<std::vector<uint8_t>> preview_blob{};
     std::string preview_title{};
     // Slicer estimates from the most recent task descriptor; 0 when unknown.
@@ -210,8 +103,7 @@ class BambuCloudClient {
     }
   }
   void submit_verification_code(std::string code);
-  bool set_chamber_light(bool on, const std::string& expected_serial = {});
-  bool set_print_command(PrintCommand command, const std::string& expected_serial = {});
+  bool queue_command(const PrinterCommand& request);
   esp_err_t start();
   BambuCloudSnapshot snapshot() const;
   BambuCloudSnapshot refreshed_snapshot();
@@ -234,10 +126,7 @@ class BambuCloudClient {
   void apply_configuration(BambuCloudCredentials credentials, std::string printer_serial);
   void handle_mqtt_event(esp_mqtt_event_handle_t event);
   void stop_mqtt_client();
-  void process_pending_chamber_light_command();
-  bool publish_chamber_light_command(bool on);
-  void process_pending_print_command();
-  bool publish_print_command(PrintCommand command);
+  void process_command();
   void task_loop();
   bool login();
   bool authenticate_with_password();
@@ -280,13 +169,6 @@ class BambuCloudClient {
   static std::string extract_cover_url(const cJSON* item);
   static std::string extract_title(const cJSON* item);
   static std::string extract_device_serial(const cJSON* item);
-  static std::string extract_status_text(const cJSON* item);
-  static std::string extract_stage_text(const cJSON* item);
-  static std::string extract_print_type_text(const cJSON* item);
-  static float extract_progress(const cJSON* item);
-  static uint32_t extract_remaining_seconds(const cJSON* item);
-  static uint16_t extract_current_layer(const cJSON* item);
-  static uint16_t extract_total_layers(const cJSON* item);
   // Slicer-derived total filament estimate for a Bambu Cloud task (grams).
   // Returns 0 when the field is missing or non-numeric (older firmware,
   // local-only mode, etc.).
@@ -294,15 +176,12 @@ class BambuCloudClient {
   // Slicer-derived total filament length estimate for a Bambu Cloud task (mm).
   // Returns 0 when missing.
   static float extract_filament_length_mm(const cJSON* item);
-  static PrintLifecycleState cloud_lifecycle_from_status(const std::string& status_text);
-  static std::string cloud_stage_label_for(const std::string& status_text,
-                                           PrintLifecycleState lifecycle);
   static const cJSON* child_object(const cJSON* object, const char* key);
   static const cJSON* child_array(const cJSON* object, const char* key);
   CloudLiveRuntimeState live_runtime_copy() const;
-  void store_live_runtime(CloudLiveRuntimeState runtime, bool notify_task);
+  void store_live_runtime(CloudLiveRuntimeState&& runtime, bool notify_task);
   CloudRestRuntimeState rest_runtime_copy() const;
-  void store_rest_runtime(CloudRestRuntimeState runtime, bool notify_task);
+  void store_rest_runtime(CloudRestRuntimeState&& runtime, bool notify_task);
   void publish_combined_snapshot();
   void apply_cloud_session_state(bool configured, bool connected, bool verification_required,
                                  bool tfa_required, const std::string& detail,
@@ -352,9 +231,7 @@ class BambuCloudClient {
   };
   LatestMailbox<LanDiscovery> lan_discovery_;
   std::string mqtt_request_topic_{};
-  std::string incoming_topic_{};
-  std::string incoming_payload_{};
-  mutable std::mutex incoming_mutex_{};
+  MqttFragments incoming_;
   std::atomic<bool> mqtt_connected_{false};
   std::atomic<bool> mqtt_subscription_acknowledged_{false};
   std::atomic<bool> network_ready_{false};
@@ -365,9 +242,6 @@ class BambuCloudClient {
   std::atomic<bool> reload_requested_{false};
   std::atomic<bool> reconfigure_requested_{false};
   std::atomic<bool> mqtt_stop_requested_{false};
-  std::atomic<bool> chamber_light_command_pending_{false};
-  std::atomic<bool> chamber_light_command_on_{false};
-  std::atomic<uint8_t> print_command_pending_{static_cast<uint8_t>(PrintCommand::kNone)};
   std::atomic<bool> received_live_payload_{false};
   std::atomic<bool> initial_sync_sent_{false};
   std::function<void(bool online)> printer_presence_callback_{};
@@ -390,11 +264,15 @@ class BambuCloudClient {
   std::atomic<uint32_t> mqtt_consecutive_failures_{0};
   std::atomic<uint32_t> mqtt_total_failures_{0};
   std::atomic<uint32_t> mqtt_total_successes_{0};
-  std::atomic<uint64_t> mqtt_last_attempt_ms_{0};
+  uint64_t mqtt_start_ms_ = 0;  // worker-owned, includes pre-callback initialization
+  MqttHandshake handshake_{};
+  MqttAttempt attempt_{};
+  std::atomic<bool> stopping_{false};
+  std::atomic<bool> transport_failed_{false};
+  std::atomic<bool> job_seen_{false};
   std::atomic<uint64_t> mqtt_last_success_ms_{0};
   std::atomic<uint64_t> mqtt_last_failure_ms_{0};
   std::atomic<uint32_t> mqtt_current_backoff_ms_{0};
-  std::atomic<int> cloud_payload_probe_logs_remaining_{3};
   mutable std::mutex auth_mutex_{};
   AuthMode auth_mode_ = AuthMode::kPassword;
   std::string tfa_key_{};

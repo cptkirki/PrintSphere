@@ -1,7 +1,6 @@
 #pragma once
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -67,13 +66,6 @@ inline uint32_t retry_after_seconds(const std::string& value, int64_t now_utc) {
   const int64_t epoch = (static_cast<int64_t>(era) * 146097 + doe - 719468) * 86400 +
                          hour * 3600 + minute * 60 + second;
   return static_cast<uint32_t>(std::clamp<int64_t>(epoch - now_utc, 0, UINT32_MAX));
-}
-
-// Only fields explicitly documented as fractions may be scaled.
-inline float progress_percent(std::string_view key, float value) {
-  if (!std::isfinite(value)) return 0.0f;
-  if (key == "progress_fraction") value *= 100.0f;
-  return std::clamp(value, 0.0f, 100.0f);
 }
 
 inline bool same_printer(std::string_view selected, std::string_view source) {

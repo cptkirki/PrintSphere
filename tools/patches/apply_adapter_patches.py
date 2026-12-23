@@ -1,135 +1,91 @@
-"""Apply the pinned LVGL safety patches, fail closed on source drift."""
-from pathlib import Path
+"""Prepare and verify pinned display and MQTT sources in the build tree."""
 import argparse
+import hashlib
+from pathlib import Path
+import subprocess
+import tempfile
 
-helperFind = """\
-    return row_bytes;
+PATCHSET = "esp_lvgl_adapter-0.8.0~1-ps1"
+HERE = Path(__file__).resolve().parent
+PATCH = HERE / "lvgl-0.8.0_1-fixes.patch"
+MQTT_PATCHSET = "espressif/mqtt-1.0.0-ps1"
+MQTT_PATCH = HERE / "mqtt-1.0.0-psram.patch"
+MQTT_SOURCES = {
+    "mqtt_client.c": (
+        "4b24720b34c2bd44b0857a5251f5392663225c618595229540b35f1529663a9a",
+        "392c892b0896e2e9e94ce283546bf34397d7ce5285dc2c6d3504b7f4a94289e7",
+    ),
+    "lib/mqtt_msg.c": (
+        "f536a71cb75bcf054f997bda520c3a2f804daa29831ed18277fb3d8f9fe00087",
+        "2ef064ff700d15b3c2eba5239bc27e375051d418d144c860fe08f727b41cd709",
+    ),
+}
+# LF-normalized SHA-256 of each stock registry source and its build-local copy.
+SOURCES = {
+    "src/adapter/esp_lv_adapter.c": (
+        "e36a96019d43d9ff83f361c3bdb7126a26fde67576ea7cf62772088eae382a37",
+        "51b5c47b4c24ebad04b6a3a12cd0d906820d8517b370c0bfebda2c30bd7ee7c0",
+    ),
+    "src/display/bridge/v9/lvgl_bridge_v9.c": (
+        "268578a836233fcd66eaf010aea2594a18ccb106a3f466319d3ff14c7ef37cba",
+        "8348c62e0fd74b692ccb92e4d6a22021a802b0a387367c58cc1f9033e52c94c7",
+    ),
+    "src/display/display_te_sync.c": (
+        "6f5220922fd134eb528e8b8206f7baafb12dfca9316c3093a3837266e221365e",
+        "d65e261473e724e7ff66dca56678f7eead3c2d8734ac4ac30a626e49bd8295b1",
+    ),
 }
 
-/**
- * @brief Default flush (single buffer, no tear protection)
- */"""
 
-helperReplace = """\
-    return row_bytes;
-}
+def read_checked(path, expected):
+    content = path.read_bytes().replace(b"\r\n", b"\n")
+    actual = hashlib.sha256(content).hexdigest()
+    if actual != expected:
+        raise RuntimeError(f"Unexpected source {path} (SHA-256 {actual}, expected {expected})")
+    return content, actual
 
-static bool display_bridge_v9_wait_tx_done(esp_lv_adapter_display_bridge_v9_t *impl,
-                                           const char *context)
-{
-    const TickType_t timeout = pdMS_TO_TICKS(200);
-    if (ulTaskNotifyTake(pdTRUE, timeout) != 0) {
-        return true;
-    }
 
-    ESP_LOGW(TAG, "PrintSphere local patch: %s TX-done notify timed out (%ums) -- releasing LVGL flush",
-             context ? context : "display", (unsigned)pdTICKS_TO_MS(timeout));
-    if (impl && impl->cfg.te_ctx) {
-        esp_lv_adapter_te_sync_record_tx_done(impl->cfg.te_ctx);
-    }
-    return false;
-}
+def verify(output, *, mqtt=False):
+    sources = MQTT_SOURCES if mqtt else SOURCES
+    return {Path(src).name: read_checked(Path(output) / Path(src).name, expected)[1]
+            for src, (_, expected) in sources.items()}
 
-/**
- * @brief Default flush (single buffer, no tear protection)
- */"""
 
-gpioFind = """\
-    /* Wait for transmission to complete */
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    if (impl->cfg.te_ctx) {
-        esp_lv_adapter_te_sync_record_tx_done(impl->cfg.te_ctx);
-    }
+def apply(root, output, *, verify_only=False, mqtt=False):
+    sources, patch = (MQTT_SOURCES, MQTT_PATCH) if mqtt else (SOURCES, PATCH)
+    root, output = Path(root).resolve(), Path(output).resolve()
+    if root == output or root in output.parents:
+        raise ValueError("Patched outputs must be outside managed_components")
+    inputs = {Path(src).name: read_checked(root / src, stock)[0]
+              for src, (stock, _) in sources.items()}
+    if verify_only:
+        return verify(output, mqtt=mqtt)
+    with tempfile.TemporaryDirectory() as temp:
+        staging = Path(temp)
+        for name, content in inputs.items():
+            (staging / name).write_bytes(content)
+        command = ["git", "-c", "core.autocrlf=false", "apply", "--no-index",
+                   *[f"--include={name}" for name in inputs], "-"]
+        subprocess.run(command, cwd=staging, check=True,
+                       input=patch.read_bytes().replace(b"\r\n", b"\n"))
+        verify(staging, mqtt=mqtt)
+        output.mkdir(parents=True, exist_ok=True)
+        for name in inputs:
+            dst = output / name
+            content = (staging / name).read_bytes()
+            if not dst.exists() or dst.read_bytes() != content:
+                dst.write_bytes(content)
+    return verify(output, mqtt=mqtt)
 
-    display_manager_flush_ready(disp);"""
-
-gpioReplace = """\
-    /* Wait for transmission to complete, but do not deadlock the LVGL worker if
-     * the panel IO completion notify is lost under TE/DMA load. */
-    const bool tx_done = display_bridge_v9_wait_tx_done(impl, "GPIO TE flush");
-    if (tx_done && impl->cfg.te_ctx) {
-        esp_lv_adapter_te_sync_record_tx_done(impl->cfg.te_ctx);
-    }
-
-    display_manager_flush_ready(disp);"""
-
-# The adapter's wakeups use index 0. SPI completion must have its own channel,
-# independent of LVGL draw synchronization and invalidation wakeups.
-notifyFind = """\
-        TaskHandle_t notify_task = display_bridge_v9_get_notify_task(impl);
-        if (notify_task) {
-            vTaskNotifyGiveFromISR(notify_task, &need_yield);
-        }
-        return (need_yield == pdTRUE);
-    }
-    bool vsync = display_bridge_v9_handle_vsync(impl);"""
-notifyReplace = notifyFind.replace(
-    "vTaskNotifyGiveFromISR(notify_task, &need_yield)",
-    "vTaskNotifyGiveIndexedFromISR(notify_task, 1, &need_yield)")
-
-clearFind = """\
-    /* Clear stale completion notifications before kicking off a new transfer. */
-    ulTaskNotifyValueClear(NULL, ULONG_MAX);"""
-clearReplace = clearFind.replace("ulTaskNotifyValueClear(NULL, ULONG_MAX)",
-                                "ulTaskNotifyValueClearIndexed(NULL, 1, ULONG_MAX)")
-
-traceDeclaration = """\
-/* Optional application diagnostics: never logs or acquires the LVGL mutex. */
-extern void printsphere_display_trace(unsigned phase) __attribute__((weak));
-#define PRINTSPHERE_DISPLAY_TRACE(phase) do { \\
-    if (printsphere_display_trace) printsphere_display_trace(phase); \\
-} while (0)
-"""
-
-def replace_once(text, before, after):
-    if after in text:
-        return text
-    if text.count(before) != 1:
-        raise RuntimeError("LVGL adapter source mismatch: " + before[:90])
-    return text.replace(before, after, 1)
-
-def apply(root):
-    path = Path(root) / "src/display/bridge/v9/lvgl_bridge_v9.c"
-    text = path.read_text(encoding="utf-8").replace("\r\n", "\n")
-    patches = [
-        ("PrintSphere local patch: %s TX-done notify timed out", helperFind, helperReplace),
-        ('display_bridge_v9_wait_tx_done(impl, "GPIO TE flush")', gpioFind, gpioReplace),
-    ]
-    original = text
-    for marker, before, after in patches:
-        if marker in text:
-            continue
-        if text.count(before) != 1:
-            raise RuntimeError(f"LVGL adapter source mismatch: {marker}")
-        text = text.replace(before, after, 1)
-    text = replace_once(text, notifyFind, notifyReplace)
-    text = replace_once(text, clearFind, clearReplace)
-    text = replace_once(text, "if (ulTaskNotifyTake(pdTRUE, timeout) != 0)",
-                        "if (ulTaskNotifyTakeIndexed(1, pdTRUE, timeout) != 0)")
-    text = replace_once(text, '#include "display_te_sync.h"',
-                        '#include "display_te_sync.h"\n' + traceDeclaration)
-    # Instrument only GPIO-TE flush, using stable boundaries instead of matching
-    # unrelated RGB/MIPI flushes. Phases: prepare, TE, submit, completion, idle.
-    start = text.index("static void display_bridge_v9_flush_gpio_te(", text.index("static bool display_bridge_v9_wait_tx_done("))
-    end = text.index("\n/**", start)
-    segment = text[start:end]
-    for before, after in [
-        ("    compact_stride_to_packed(", "    PRINTSPHERE_DISPLAY_TRACE(1);\n    compact_stride_to_packed("),
-        ("    /* Wait for TE signal", "    PRINTSPHERE_DISPLAY_TRACE(2);\n    /* Wait for TE signal"),
-        ("    esp_err_t ret = esp_lcd_panel_draw_bitmap(", "    PRINTSPHERE_DISPLAY_TRACE(3);\n    esp_err_t ret = esp_lcd_panel_draw_bitmap("),
-        ("    const bool tx_done =", "    PRINTSPHERE_DISPLAY_TRACE(4);\n    const bool tx_done ="),
-        ("    display_manager_flush_ready(disp);", "    PRINTSPHERE_DISPLAY_TRACE(0);\n    display_manager_flush_ready(disp);"),
-    ]:
-        if after not in segment:
-            if before not in segment:
-                raise RuntimeError("LVGL GPIO-TE diagnostics source mismatch")
-            segment = segment.replace(before, after)
-    text = text[:start] + segment + text[end:]
-    if text != original:
-        path.write_text(text, encoding="utf-8", newline="\n")
-    print("LVGL adapter safety patch verified")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", default="managed_components/espressif__esp_lvgl_adapter")
-    apply(parser.parse_args().root)
+    parser.add_argument("--root")
+    parser.add_argument("--output")
+    parser.add_argument("--mqtt", action="store_true")
+    parser.add_argument("--verify", action="store_true")
+    args = parser.parse_args()
+    root = args.root or "managed_components/espressif__" + ("mqtt" if args.mqtt else "esp_lvgl_adapter")
+    output = args.output or "build/patched_" + ("mqtt" if args.mqtt else "adapter")
+    apply(root, output, verify_only=args.verify, mqtt=args.mqtt)
+    print(f"Verified {MQTT_PATCHSET if args.mqtt else PATCHSET} in {output}")

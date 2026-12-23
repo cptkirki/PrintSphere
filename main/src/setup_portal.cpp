@@ -3,6 +3,8 @@
 #include "printsphere/task_start.hpp"
 #include "printsphere/utf8.hpp"
 #include "printsphere/setup_portal.hpp"
+#include "printsphere/portal_request.hpp"
+#include "sdkconfig.h"
 
 #include <algorithm>
 #include <cctype>
@@ -30,6 +32,9 @@
 #include "printsphere/debug_log_buffer.hpp"
 #include "printsphere/time_sync.hpp"
 #include "printsphere/ui.hpp"
+#if defined(PRINTSPHERE_AMOLED_SPI_TRACE)
+#include "bsp/amoled_spi_trace.h"
+#endif
 
 namespace printsphere {
 
@@ -55,7 +60,7 @@ class OtaLease {
 
 constexpr char kTag[] = "printsphere.portal";
 constexpr size_t kMaxRequestBody = 12 * 1024;
-constexpr char kPortalSessionCookieName[] = "printsphere_portal_session";
+using portal::session_cookie_header;
 constexpr uint64_t kPortalPinLifetimeMs = 2ULL * 60ULL * 1000ULL;
 constexpr uint64_t kPortalSessionLifetimeMs = 10ULL * 60ULL * 1000ULL;
 constexpr uint64_t kPortalSessionExtendMs = 5ULL * 60ULL * 1000ULL;
@@ -68,63 +73,9 @@ constexpr char kFaviconSvg[] =
     "</svg>";
 
 
-std::string read_string_field(const cJSON* object, const char* key) {
-  const cJSON* item = cJSON_GetObjectItemCaseSensitive(object, key);
-  if (!cJSON_IsString(item) || item->valuestring == nullptr) {
-    return {};
-  }
-  return item->valuestring;
-}
-
-bool read_bool_field(const cJSON* object, const char* key, bool fallback) {
-  if (object == nullptr || key == nullptr || key[0] == '\0') {
-    return fallback;
-  }
-
-  const cJSON* item = cJSON_GetObjectItemCaseSensitive(object, key);
-  if (cJSON_IsBool(item)) {
-    return cJSON_IsTrue(item);
-  }
-  if (!cJSON_IsString(item) || item->valuestring == nullptr) {
-    return fallback;
-  }
-
-  std::string value = item->valuestring;
-  size_t start = 0;
-  while (start < value.size() && std::isspace(static_cast<unsigned char>(value[start])) != 0) {
-    ++start;
-  }
-  size_t end = value.size();
-  while (end > start && std::isspace(static_cast<unsigned char>(value[end - 1])) != 0) {
-    --end;
-  }
-  value = value.substr(start, end - start);
-  for (char& ch : value) {
-    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-  }
-
-  if (value == "1" || value == "true" || value == "on" || value == "enabled") {
-    return true;
-  }
-  if (value == "0" || value == "false" || value == "off" || value == "disabled") {
-    return false;
-  }
-  return fallback;
-}
-
-std::string trim_copy(const std::string& input) {
-  size_t start = 0;
-  while (start < input.size() && std::isspace(static_cast<unsigned char>(input[start])) != 0) {
-    ++start;
-  }
-
-  size_t end = input.size();
-  while (end > start && std::isspace(static_cast<unsigned char>(input[end - 1])) != 0) {
-    --end;
-  }
-
-  return input.substr(start, end - start);
-}
+using portal::read_bool_field;
+using portal::read_string_field;
+using portal::trim_copy;
 
 WifiCredentials merge_wifi_credentials(WifiCredentials submitted,
                                        const WifiCredentials& stored) {
@@ -138,15 +89,6 @@ BambuCloudCredentials merge_cloud_credentials(BambuCloudCredentials submitted,
                                               const BambuCloudCredentials& stored) {
   if (submitted.password.empty() && !submitted.email.empty() && submitted.email == stored.email) {
     submitted.password = stored.password;
-  }
-  return submitted;
-}
-
-PrinterConnection merge_printer_connection(PrinterConnection submitted,
-                                           const PrinterConnection& stored) {
-  if (submitted.access_code.empty() && !submitted.serial.empty() &&
-      submitted.serial == stored.serial) {
-    submitted.access_code = stored.access_code;
   }
   return submitted;
 }
@@ -261,6 +203,15 @@ uint64_t now_ms() {
   return static_cast<uint64_t>(esp_timer_get_time() / 1000ULL);
 }
 
+// Buffered uploads can keep the OTA writer runnable across many flash writes.
+// Block for at least one full tick so the idle task can service its watchdog.
+void yield_during_ota(uint64_t& last_yield_ms) {
+  const uint64_t now = now_ms();
+  if (now - last_yield_ms < 100) return;
+  vTaskDelay(2);
+  last_yield_ms = now_ms();
+}
+
 uint32_t remaining_seconds(uint64_t expiry_ms, uint64_t current_ms) {
   if (expiry_ms <= current_ms) {
     return 0;
@@ -322,11 +273,6 @@ std::string request_cookie(httpd_req_t* request, const char* key) {
   return cookie_value(buffer.data(), key);
 }
 
-std::string session_cookie_header(const std::string& token, uint32_t max_age_s) {
-  return std::string(kPortalSessionCookieName) + "=" + token + "; Max-Age=" +
-         std::to_string(max_age_s) + "; HttpOnly; SameSite=Strict; Path=/";
-}
-
 void append_portal_access_fields(std::string* body, const PortalAccessSnapshot& access) {
   if (body == nullptr) {
     return;
@@ -359,6 +305,28 @@ esp_err_t send_json(httpd_req_t* request, const std::string& body) {
   httpd_resp_set_type(request, "application/json");
   httpd_resp_set_hdr(request, "Cache-Control", "no-store");
   return httpd_resp_send(request, body.c_str(), body.size());
+}
+
+esp_err_t send_profile_error(httpd_req_t* request, esp_err_t error) {
+  ESP_LOGW(kTag, "Profile operation failed: %s", esp_err_to_name(error));
+  if (error == ESP_ERR_NOT_FOUND) {
+    httpd_resp_set_status(request, "404 Not Found");
+    return send_json(request, "{\"error\":\"Profile not found\"}");
+  }
+  if (error == ESP_ERR_NO_MEM) {
+    httpd_resp_set_status(request, "507 Insufficient Storage");
+    return send_json(request, "{\"error\":\"Insufficient space for printer profile\",\"detail\":\"Up to 16 profiles are supported.\"}");
+  }
+  httpd_resp_set_status(request, "500 Internal Server Error");
+  return send_json(request, "{\"error\":\"Could not save printer profile\"}");
+}
+
+PrinterProfile local_profile(const PrinterConnection& printer) {
+  PrinterProfile profile;
+  profile.host = printer.host;
+  profile.serial = printer.serial;
+  profile.access_code = printer.access_code;
+  return profile;
 }
 
 esp_err_t receive_json_body(httpd_req_t* request, cJSON** root_out) {
@@ -646,6 +614,7 @@ void append_local_status_fields(std::string* body, const PrinterSnapshot& local,
   *body += (local.connection == PrinterConnectionState::kOnline ? "true" : "false");
   *body += ",\"local_configured\":";
   *body += (local_configured ? "true" : "false");
+  *body += ",\"local_resolved_serial\":\"" + json_escape(local.resolved_serial) + "\"";
   *body += ",\"local_detail\":\"" + json_escape(local.detail) + "\"";
 }
 
@@ -681,6 +650,17 @@ void append_mqtt_telemetry_fields(std::string* body, const MqttTelemetry& local,
     *body += ",\"";
     *body += prefix;
     *body += "_current_backoff_ms\":" + std::to_string(t.current_backoff_ms);
+    const auto metric = [&](const char* name, uint32_t value) {
+      *body += ",\"";
+      *body += prefix;
+      *body += name;
+      *body += "\":" + std::to_string(value);
+    };
+    metric("_connect_attempts", t.connect_attempts);
+    metric("_last_connect_ms", t.last_connect_ms);
+    metric("_retry_in_ms", t.retry_in_ms);
+    metric("_connect_internal_free_bytes", t.connect_internal_free_bytes);
+    metric("_connect_internal_largest_bytes", t.connect_internal_largest_bytes);
     *body += ",\"";
     *body += prefix;
     *body += "_last_attempt_s_ago\":" + std::to_string(seconds_ago(t.last_attempt_ms));
@@ -820,7 +800,7 @@ bool SetupPortal::is_request_authorized(httpd_req_t* request) {
     return true;
   }
 
-  const std::string presented = request_cookie(request, kPortalSessionCookieName);
+  const std::string presented = request_cookie(request, portal::kSessionCookieName);
   if (presented.empty()) {
     return false;
   }
@@ -849,7 +829,6 @@ esp_err_t SetupPortal::send_unlock_page(httpd_req_t* request) {
   const std::string clear_cookie = session_cookie_header("", 0);
 
   std::string html;
-  html.reserve(56 * 1024);
   html.reserve(5000);
   html += "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">";
   html += "<title>PrintSphere Unlock</title><style>";
@@ -886,7 +865,7 @@ esp_err_t SetupPortal::start() {
 
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.server_port = 80;
-  config.stack_size = 12288;  // 8192 was too small — handle_root builds ~40KB HTML on the stack
+  config.stack_size = 12288;
   // Leave some headroom for portal endpoints so feature additions do not silently exhaust slots.
   config.max_uri_handlers = 40;
   config.recv_wait_timeout = 30;
@@ -1179,15 +1158,16 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
   const bool filament_anim = portal->config_store_.load_filament_anim_enabled();
   const bool audio_enabled_cfg = portal->config_store_.load_audio_enabled();
   const int audio_volume_cfg = portal->config_store_.load_audio_volume_percent();
-  const PrinterProfile active_profile = portal->config_store_.load_active_printer_profile();
-  const PrinterConnection printer = active_profile.to_connection();
+  uint8_t active_idx = 0;
+  const auto all_profiles = portal->config_store_.load_printer_profiles(&active_idx);
+  const PrinterConnection printer = all_profiles.empty()
+      ? PrinterConnection{} : all_profiles[active_idx].to_connection();
   const ArcColorScheme arc_colors = portal->config_store_.load_arc_color_scheme();
   const CloudPortalPresentation cloud_portal =
       cloud_portal_presentation(portal->cloud_client_.refreshed_snapshot());
   const BambuCloudSnapshot& cloud_snapshot = cloud_portal.snapshot;
   const PrinterSnapshot local_snapshot = portal->printer_client_.snapshot();
   const auto all_cloud_devices = portal->cloud_client_.get_cloud_devices();
-  const auto all_profiles = portal->config_store_.load_printer_profiles();
   const std::string effective_printer_serial = [&]() -> std::string {
     if (!printer.serial.empty()) return printer.serial;
     for (const auto& cd : all_cloud_devices) {
@@ -1332,11 +1312,17 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
       bat_policy.dim_enabled || bat_policy.screen_off_enabled ? "Active" : "Disabled";
   const char* bat_badge_class =
       bat_policy.dim_enabled || bat_policy.screen_off_enabled ? "info" : "idle";
-  const PowerSnapshot power = portal->pmu_manager_.sample();
-  std::string html;
-  html.reserve(56 * 1024);
+  const PowerSnapshot power = portal->pmu_manager_.snapshot();
+  constexpr size_t kChunkBytes = 2048;
+  std::unique_ptr<char[]> buffer(new (std::nothrow) char[kChunkBytes]);
+  if (!buffer) return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Low memory");
+  httpd_resp_set_type(request, "text/html");
+  httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+  portal::ChunkedPage html([request](const char* data, size_t size) {
+    return httpd_resp_send_chunk(request, data, size);
+  }, buffer.get(), kChunkBytes);
 
-  const auto add_badge = [](std::string* html, const char* id, const std::string& label,
+  const auto add_badge = [](auto* html, const char* id, const std::string& label,
                             const std::string& value, const char* state_class) {
     *html += "<div class=\"badge ";
     *html += state_class;
@@ -1352,7 +1338,7 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
     *html += html_escape(value);
     *html += "</span></div>";
   };
-  const auto add_summary_pill = [](std::string* html, const std::string& value,
+  const auto add_summary_pill = [](auto* html, const std::string& value,
                                    const char* state_class, const char* id = nullptr) {
     *html += "<span class=\"summary-pill ";
     *html += state_class;
@@ -1533,6 +1519,12 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
               : "Only the Wi-Fi step is available while the ESP is running its setup access point.";
   html += "</div>";
   html += "</section>";
+
+  html += "<div id=\"ntp-wait\" class=\"hint-box";
+  if (!wifi_connected || time_sync::clock_ready()) html += " hidden";
+  html += "\">Waiting for network time from ";
+  html += html_escape(CONFIG_PRINTSPHERE_NTP_SERVER);
+  html += ". Printer connections and firmware downloads need a valid clock. Check NTP access.</div>";
 
   // --- Reorderable provisioning section renderers ---
   const auto render_wifi_section = [&]() {
@@ -1819,11 +1811,14 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
   // Live battery info (if PMU available)
   if (power.available && power.battery_present) {
     char bat_info[80] = {};
-    std::snprintf(bat_info, sizeof(bat_info), "Battery: %u%% \xC2\xB7 %s",
-                  static_cast<unsigned>(power.battery_percent),
-                  power.charging ? "Charging" : (power.usb_present ? "USB (not charging)" : "On battery"));
-    html += "<p class=\"micro\">";
+    if (power.battery_percent_known) {
+      std::snprintf(bat_info, sizeof(bat_info), "%u%%", static_cast<unsigned>(power.battery_percent));
+    } else {
+      std::snprintf(bat_info, sizeof(bat_info), "unknown");
+    }
+    html += "<p class=\"micro\">Battery: ";
     html += bat_info;
+    html += power.charging ? " (charging)" : (power.usb_present ? " (USB)" : " (on battery)");
     if (power.temperature_c > 0.0f) {
       char tmp[24] = {};
       std::snprintf(tmp, sizeof(tmp), " \xC2\xB7 %.1f\xC2\xB0" "C", power.temperature_c);
@@ -1939,7 +1934,7 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
         html += std::to_string(i);
         html += "\">";
         if (has_pcm) {
-          html += stored_name.empty() ? "Custom" : stored_name;
+          html += stored_name.empty() ? "Custom" : html_escape(stored_name);
         } else {
           html += "Built-in";
         }
@@ -2053,9 +2048,8 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
 
   // --- Printer Selection section ---
   if (show_connection_steps) {
-    const auto profiles = portal->config_store_.load_printer_profiles();
-    const uint8_t active_idx = portal->config_store_.load_active_printer_index();
-    const auto cloud_devices = portal->cloud_client_.get_cloud_devices();
+    const auto& profiles = all_profiles;
+    const auto& cloud_devices = all_cloud_devices;
     const std::string printer_count_str = std::to_string(profiles.size());
     const char* printer_badge_class = profiles.empty() ? "idle" : "ok";
     begin_collapsible_section(
@@ -2104,6 +2098,7 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
         html += html_escape(p.host);
         html += "</span>";
       }
+      if (p.lan_disabled) html += "<span class=\"printer-tag\">LAN off</span>";
       if (has_cloud) {
         html += "<span class=\"printer-tag ok\">Cloud</span>";
       }
@@ -2119,10 +2114,16 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
         html += std::to_string(p.index);
         html += "\">Select</button>";
       }
-      if (p.has_local_config()) {
+      if (p.has_local_config() || (p.cloud_bound && !p.lan_disabled)) {
         html += "<button type=\"button\" class=\"secondary printer-clear-local-btn\" data-index=\"";
         html += std::to_string(p.index);
         html += "\">Clear Local</button>";
+      }
+      if (p.cloud_bound && (p.lan_disabled || (!p.host.empty() && !p.host_from_cloud) ||
+                            (!p.access_code.empty() && !p.access_code_from_cloud))) {
+        html += "<button type=\"button\" class=\"secondary printer-clear-local-btn\" data-auto=\"true\" data-index=\"";
+        html += std::to_string(p.index);
+        html += "\">Auto LAN</button>";
       }
       html += "<button type=\"button\" class=\"secondary printer-delete-btn\" data-index=\"";
       html += std::to_string(p.index);
@@ -2348,6 +2349,7 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
   html += "let cloudFollowupDetail='';";
   html += "let localFollowupTimer=null;";
   html += "let localFollowupUntil=0;";
+  html += "let localExpectedSerial='';";
   html += "let localFollowupDetail='';";
   html += "let cloudSuccessReloadScheduled=false;";
   html += "let healthInFlight=false;";
@@ -2471,10 +2473,14 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
           "const wifiValue=body.wifi_connected?('Connected - '+(body.wifi_ip||'')):'Not connected';"
           "setBadge('wifi-badge','Wi-Fi',wifiValue,body.wifi_connected?'ok':'warn');"
           "var wd=document.getElementById('wifi-detail');if(wd){wd.textContent=wifiValue;}"
+          "const ntp=document.getElementById('ntp-wait');"
+          "if(ntp)ntp.classList.toggle('hidden',!body.wifi_connected||!!body.clock_ready);"
           "renderCloudStatus(body);"
           "const sourceMode=body.source_mode||savedConfig.source_mode||'hybrid';"
           "const sourceValue=sourceMode==='local_only'?'Local only':(sourceMode==='cloud_only'?'Cloud only':'Hybrid (recommended)');"
           "setBadge('source-badge','Source',sourceValue,'info');"
+          "if(Date.now()<localFollowupUntil&&body.local_resolved_serial!==localExpectedSerial){"
+          "body.local_connected=false;body.local_error=false;body.local_detail=localFollowupDetail;}"
           "renderLocalStatus(body);"
           "renderMqttTelemetry(body);"
           "if(Date.now()>statusLockUntil){"
@@ -2527,7 +2533,7 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
           "var attempt=body[prefix+'_last_attempt_s_ago'];"
           "var success=body[prefix+'_last_success_s_ago'];"
           "var failure=body[prefix+'_last_failure_s_ago'];"
-          "var backoff=body[prefix+'_current_backoff_ms']||0;"
+          "var retry=body[prefix+'_retry_in_ms']||0;"
           "var parts=[];"
           "parts.push(connected?'\\u25CF connected':'\\u25CB disconnected');"
           "parts.push('last attempt '+fmtAgo(attempt));"
@@ -2536,11 +2542,12 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
           "parts.push(fails+' failure'+(fails===1?'':'s')+' total');"
           "if(consec>0){parts.push(consec+' consecutive');}"
           "if(failure>=0){parts.push('last fail '+fmtAgo(failure));}"
-          "if(backoff>0){parts.push('backoff '+(backoff>=1000?Math.round(backoff/1000)+'s':backoff+'ms'));}"
+          "if(retry>0){parts.push('retry in '+Math.ceil(retry/1000)+'s');}"
           "el.textContent=parts.join(' \\u2022 ');}"
           "fillBox('mqtt-local-telemetry','mqtt_local');"
           "fillBox('mqtt-cloud-telemetry','mqtt_cloud');}";
-  html += "function startLocalFollowup(detail,timeoutMs){"
+  html += "function startLocalFollowup(serial,detail,timeoutMs){"
+          "localExpectedSerial=serial;"
           "localFollowupDetail=detail||'Saving printer credentials and connecting to local MQTT now.';"
           "localFollowupUntil=Date.now()+(timeoutMs||12000);"
           "renderLocalStatus({local_connected:false,local_error:false,local_configured:true,local_detail:localFollowupDetail});"
@@ -2548,7 +2555,7 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
           "const poll=async()=>{"
           "let body=await updateHealth();"
           "if(!body){body=await forceHealthRefresh();}"
-          "if(body&&body.local_connected){setStatus('Local path connected',body.local_detail||'Connected to local Bambu MQTT.',5000);stopLocalFollowup();return;}"
+          "if(body&&body.local_connected){setStatus('Local path connected',body.local_detail||'Connected to local Bambu MQTT.',5000);stopLocalFollowup();schedulePortalReload(800);return;}"
           "if(body&&body.local_error){setStatus('Local path error',body.local_detail||'The local MQTT path returned an error.',8000);stopLocalFollowup();return;}"
           "if(Date.now()>=localFollowupUntil){await forceHealthRefresh();stopLocalFollowup();return;}"
           "localFollowupTimer=setTimeout(poll,600);};"
@@ -2625,8 +2632,24 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
           "catch(error){if(Date.now()>statusLockUntil){setStatus('Portal reachable','Live status could not be refreshed right now.',0);}}"
           "finally{healthInFlight=false;}return null;}";
   html += "function buildArcPayload(){const payload={};arcInputIds.forEach((id)=>{const input=document.getElementById(id);if(input){payload[id]=input.value;}});return payload;}";
-  html += "function buildPayload(){return Object.assign({wifi_ssid:trimmedValue('wifi_ssid'),"
-          "wifi_password:valueOf('wifi_password'),"
+  html += "function buildBatteryPayload(){return {"
+          "bat_dim_enabled:(batDimSelect?batDimSelect.value==='true':savedConfig.bat_dim_enabled!==false),"
+          "bat_dim_brightness:(batDimBrightnessSelect?batDimBrightnessSelect.value:String(savedConfig.bat_dim_brightness||'0')),"
+          "bat_off_enabled:(batOffSelect?batOffSelect.value==='true':savedConfig.bat_off_enabled!==false),"
+          "bat_dim_timeout_idle:Number(batDimTimeoutIdleSelect?batDimTimeoutIdleSelect.value:savedConfig.bat_dim_timeout_idle||20),"
+          "bat_dim_timeout_active:Number(batDimTimeoutActiveSelect?batDimTimeoutActiveSelect.value:savedConfig.bat_dim_timeout_active||30),"
+          "bat_off_timeout_idle:Number(batOffTimeoutIdleSelect?batOffTimeoutIdleSelect.value:savedConfig.bat_off_timeout_idle||60),"
+          "bat_off_timeout_active:Number(batOffTimeoutActiveSelect?batOffTimeoutActiveSelect.value:savedConfig.bat_off_timeout_active||120),"
+          "bat_usb_ps:batUsbPsSelect?batUsbPsSelect.value==='true':savedConfig.bat_usb_ps===true"
+          "};}";
+  html += "function buildPayload(){"
+          "const wifi={wifi_ssid:valueOf('wifi_ssid'),wifi_password:valueOf('wifi_password')};"
+          "if(!document.getElementById('display_rotation'))return Object.assign(wifi,{wifi_only:true});"
+          "const local={};"
+          "const host=trimmedValue('printer_host'),serial=trimmedValue('printer_serial'),code=trimmedValue('printer_access_code');"
+          "if(document.getElementById('printer_serial')&&(code||host!==savedConfig.printer_host||serial!==savedConfig.printer_serial)){"
+          "Object.assign(local,{printer_host:host,printer_serial:serial,printer_access_code:code});}"
+          "return Object.assign(wifi,local,{"
           "cloud_email:(document.getElementById('cloud_email')?trimmedValue('cloud_email'):savedConfig.cloud_email),"
           "cloud_region:(document.getElementById('cloud_region')?valueOf('cloud_region'):savedConfig.cloud_region||'eu'),"
           "cloud_password:(document.getElementById('cloud_password')?valueOf('cloud_password'):''),"
@@ -2635,17 +2658,7 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
           "filament_wake:(document.getElementById('filament_wake')?valueOf('filament_wake')==='true':savedConfig.filament_wake===true),"
           "filament_anim:(document.getElementById('filament_anim')?valueOf('filament_anim')==='true':savedConfig.filament_anim!==false),"
           "source_mode:(document.getElementById('source_mode')?valueOf('source_mode'):savedConfig.source_mode)||'hybrid',"
-          "printer_host:(document.getElementById('printer_host')?trimmedValue('printer_host'):savedConfig.printer_host),"
-          "printer_serial:(document.getElementById('printer_serial')?trimmedValue('printer_serial'):savedConfig.printer_serial),"
-          "printer_access_code:(document.getElementById('printer_access_code')?trimmedValue('printer_access_code'):'' ),"
-          "bat_dim_enabled:(batDimSelect?batDimSelect.value==='true':savedConfig.bat_dim_enabled!==false),"
-          "bat_dim_brightness:(batDimBrightnessSelect?batDimBrightnessSelect.value:String(savedConfig.bat_dim_brightness||'0')),"
-          "bat_off_enabled:(batOffSelect?batOffSelect.value==='true':savedConfig.bat_off_enabled!==false),"
-          "bat_dim_timeout_idle:Number(batDimTimeoutIdleSelect?batDimTimeoutIdleSelect.value:savedConfig.bat_dim_timeout_idle||20),"
-          "bat_dim_timeout_active:Number(batDimTimeoutActiveSelect?batDimTimeoutActiveSelect.value:savedConfig.bat_dim_timeout_active||30),"
-          "bat_off_timeout_idle:Number(batOffTimeoutIdleSelect?batOffTimeoutIdleSelect.value:savedConfig.bat_off_timeout_idle||60),"
-          "bat_off_timeout_active:Number(batOffTimeoutActiveSelect?batOffTimeoutActiveSelect.value:savedConfig.bat_off_timeout_active||120)"
-          "},buildArcPayload());}";
+          "},buildBatteryPayload(),buildArcPayload());}";
   html += "async function postArcColors(url){const response=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(buildArcPayload())});"
           "const body=await response.json().catch(()=>({}));if(!response.ok){throw new Error(body.error||'Arc color request failed');}return body;}";
   html += "function queueArcPreview(){clearTimeout(arcPreviewTimer);arcPreviewTimer=setTimeout(async()=>{try{await postArcColors('/api/arc/preview');}"
@@ -2786,24 +2799,15 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
   html += "if(batOffTimeoutActiveSelect){batOffTimeoutActiveSelect.addEventListener('change',updateBatDisplayControls);}";
   html += "if(batUsbPsSelect){batUsbPsSelect.addEventListener('change',updateBatDisplayControls);}";
   html += "if(batDisplayApplyButton){batDisplayApplyButton.addEventListener('click',async()=>{"
-          "const bat_dim_enabled=batDimSelect?batDimSelect.value==='true':savedConfig.bat_dim_enabled!==false;"
-          "const bat_dim_brightness=batDimBrightnessSelect?batDimBrightnessSelect.value:String(savedConfig.bat_dim_brightness||'0');"
-          "const bat_off_enabled=batOffSelect?batOffSelect.value==='true':savedConfig.bat_off_enabled!==false;"
-          "const bat_dim_timeout_idle=Number(batDimTimeoutIdleSelect?batDimTimeoutIdleSelect.value:savedConfig.bat_dim_timeout_idle||20);"
-          "const bat_dim_timeout_active=Number(batDimTimeoutActiveSelect?batDimTimeoutActiveSelect.value:savedConfig.bat_dim_timeout_active||30);"
-          "const bat_off_timeout_idle=Number(batOffTimeoutIdleSelect?batOffTimeoutIdleSelect.value:savedConfig.bat_off_timeout_idle||60);"
-          "const bat_off_timeout_active=Number(batOffTimeoutActiveSelect?batOffTimeoutActiveSelect.value:savedConfig.bat_off_timeout_active||120);"
-          "const bat_usb_ps=batUsbPsSelect?batUsbPsSelect.value==='true':savedConfig.bat_usb_ps===true;"
+          "const battery=buildBatteryPayload();"
           "batDisplayApplyButton.disabled=true;setStatus('Applying energy settings...','Saving settings and restarting the ESP now.',15000);"
-          "try{const response=await fetch('/api/battery-display',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({bat_dim_enabled,bat_dim_brightness,bat_off_enabled,bat_dim_timeout_idle,bat_dim_timeout_active,bat_off_timeout_idle,bat_off_timeout_active,bat_usb_ps})});"
+          "try{const response=await fetch('/api/battery-display',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(battery)});"
           "const body=await response.json().catch(()=>({}));"
-          "if(response.ok){savedConfig.bat_dim_enabled=bat_dim_enabled;savedConfig.bat_dim_brightness=bat_dim_brightness;savedConfig.bat_off_enabled=bat_off_enabled;"
-              "savedConfig.bat_dim_timeout_idle=bat_dim_timeout_idle;savedConfig.bat_dim_timeout_active=bat_dim_timeout_active;"
-              "savedConfig.bat_off_timeout_idle=bat_off_timeout_idle;savedConfig.bat_off_timeout_active=bat_off_timeout_active;"
-              "savedConfig.bat_usb_ps=bat_usb_ps;"
+          "if(response.ok){Object.assign(savedConfig,battery);"
               "updateBatDisplayControls();setStatus('Saved. Restarting ESP...','The connection will drop briefly during reboot.',30000);}"
           "else{setStatus(body.error||'Energy settings change failed',body.detail||'The energy settings could not be saved.',8000);batDisplayApplyButton.disabled=false;updateBatDisplayControls();}}"
-          "catch(error){setStatus('Energy settings change failed','The request to the ESP could not be completed.',8000);batDisplayApplyButton.disabled=false;updateBatDisplayControls();}})}";  html += "if(sourceModeSelect){sourceModeSelect.addEventListener('change',updateSourceModeControls);}";
+          "catch(error){setStatus('Energy settings change failed','The request to the ESP could not be completed.',8000);batDisplayApplyButton.disabled=false;updateBatDisplayControls();}});}";
+  html += "if(sourceModeSelect){sourceModeSelect.addEventListener('change',updateSourceModeControls);}";
   html += "if(sourceModeApplyButton){sourceModeApplyButton.addEventListener('click',async()=>{const source_mode=valueOf('source_mode')||'hybrid';"
           "if(source_mode===(savedConfig.source_mode||'hybrid')){updateSourceModeControls();return;}"
           "sourceModeApplyButton.disabled=true;setStatus('Applying connection mode...','Saving the new mode and restarting the ESP now.',15000);"
@@ -2833,14 +2837,14 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
   html += "if(localConnectButton){localConnectButton.addEventListener('click',async()=>{const printer_host=trimmedValue('printer_host');"
           "const printer_serial=trimmedValue('printer_serial');"
           "const printer_access_code=trimmedValue('printer_access_code');"
-          "const source_mode=savedConfig.source_mode||'hybrid';"
           "if(!printer_host||!printer_serial){setStatus('Local credentials missing','Enter printer host and serial first.',5000);return;}"
           "stopLocalFollowup();localConnectButton.disabled=true;setStatus('Connecting local path...','Saving printer credentials and reconnecting MQTT now.',8000);"
-          "try{const response=await fetch('/api/local/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({printer_host,printer_serial,printer_access_code,source_mode})});"
+          "try{const response=await fetch('/api/local/connect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({printer_host,printer_serial,printer_access_code})});"
           "const body=await response.json().catch(()=>({}));renderLocalStatus(body);"
           "if(response.ok){if(body.local_connected){setStatus('Local path connected',body.detail||'Connected to local Bambu MQTT.',7000);schedulePortalReload(800);}"
           "else if(body.local_error){setStatus('Local path error',body.detail||'The local MQTT path returned an error.',8000);}"
-          "else{const detail=body.detail||'Waiting for local printer response...';setStatus('Local path started',detail,4000);startLocalFollowup(detail,12000);schedulePortalReload(2000);}}"
+          "else if(body.status==='saved'){setStatus('Saved',body.detail,6000);schedulePortalReload(2500);}"
+          "else{const detail=body.detail||'Waiting for local printer response...';setStatus('Local path started',detail,4000);startLocalFollowup(printer_serial,detail,12000);}}"
           "else{setStatus(body.error||'Local connect failed',body.detail||'Please review the local printer fields and try again.',8000);}}"
           "catch(error){setStatus('Local request failed','The request to the ESP did not complete successfully.',7000);}finally{localConnectButton.disabled=false;updateHealth();}});}";
   html += "const tokenButton=document.getElementById('cloud-token-button');if(tokenButton){tokenButton.addEventListener('click',async()=>{"
@@ -2948,10 +2952,11 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
           "catch(e){setStatus('Switch failed','Request could not be completed.',6000);btn.disabled=false;}});});";
   html += "document.querySelectorAll('.printer-clear-local-btn').forEach(btn=>{"
           "btn.addEventListener('click',async()=>{"
-          "if(!confirm('Clear local connection (host & access code) for this printer?'))return;"
+          "const automatic=btn.dataset.auto==='true';"
+          "if(!confirm(automatic?'Use automatically discovered LAN settings for this printer?':'Clear LAN settings and disable automatic discovery for this printer?'))return;"
           "btn.disabled=true;"
           "try{const r=await fetch('/api/printers/clear-local',{method:'POST',headers:{'Content-Type':'application/json'},"
-          "body:JSON.stringify({index:parseInt(btn.dataset.index)})});"
+          "body:JSON.stringify({index:parseInt(btn.dataset.index),automatic})});"
           "if(r.ok){location.reload();}else{const body=await r.json();setStatus(body.error||'Clear failed',body.detail||'',6000);btn.disabled=false;}}"
           "catch(e){setStatus('Clear failed','',6000);btn.disabled=false;}});});";
   html += "document.querySelectorAll('.printer-delete-btn').forEach(btn=>{"
@@ -2993,6 +2998,8 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
   html += "if(xhr.status===200){otaBar.style.width='100%';";
   html += "otaStatus.textContent='Flash successful - device is restarting...';";
   html += "setStatus('Firmware flashed','PrintSphere is rebooting to the new firmware now.',60000);}";
+  html += "else if(body.status==='saved'&&body.rebooting===false){otaBar.style.width='100%';"
+          "otaStatus.textContent=body.detail;setStatus('Firmware installed',body.detail,60000);}";
   html += "else{otaStatus.textContent='Upload failed: '+(body.error||xhr.statusText||'unknown error');otaBtn.disabled=false;}};";
   html += "xhr.onerror=function(){otaStatus.textContent='Upload failed - network error.';otaBtn.disabled=false;};";
   html += "xhr.open('POST','/api/ota/upload');";
@@ -3103,9 +3110,7 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
 #endif
   html += "</main></body></html>";
 
-  httpd_resp_set_type(request, "text/html");
-  httpd_resp_set_hdr(request, "Cache-Control", "no-store");
-  return httpd_resp_send(request, html.c_str(), html.size());
+  return html.finish();
 }
 
 esp_err_t SetupPortal::handle_favicon(httpd_req_t* request) {
@@ -3130,6 +3135,8 @@ esp_err_t SetupPortal::handle_health(httpd_req_t* request) {
     body += ",\"source_mode\":\"";
     body += to_string(portal->config_store_.load_source_mode());
     body += "\",";
+    body += "\"clock_ready\":";
+    body += time_sync::clock_ready() ? "true," : "false,";
     body += "\"wifi_connected\":";
     body += (portal->wifi_manager_.is_station_connected() ? "true" : "false");
     body += ",";
@@ -3148,14 +3155,38 @@ esp_err_t SetupPortal::handle_health(httpd_req_t* request) {
   const int64_t current_us = esp_timer_get_time();
   const int64_t phase_since = ui.work_phase_since_us();
   const int64_t frame_at = ui.last_frame_us();
+  const int64_t worker_at = ui.last_worker_us();
+  const int64_t power_since = ui.power_io_since_us();
   body += ",\"ui_performance\":{\"phase\":\"";
   body += ui_work_phase_name(ui.work_phase());
   body += "\",\"phase_age_ms\":" + std::to_string(phase_since > 0 ? std::max<int64_t>(0, current_us - phase_since) / 1000 : 0);
+  body += ",\"power_io_age_ms\":" + std::to_string(power_since > 0 ? std::max<int64_t>(0, current_us - power_since) / 1000 : -1);
+  body += ",\"last_worker_age_ms\":" + std::to_string(worker_at > 0 ? std::max<int64_t>(0, current_us - worker_at) / 1000 : -1);
   body += ",\"last_frame_age_ms\":" + std::to_string(frame_at > 0 ? std::max<int64_t>(0, current_us - frame_at) / 1000 : -1);
+#if defined(PRINTSPHERE_AMOLED_ASYNC_TE)
+  body += ",\"display_pipeline\":\"async_full\"";
+#elif defined(PRINTSPHERE_HW_VARIANT_AMOLED_1_75)
+  body += ",\"display_pipeline\":\"sync_full\"";
+#else
+  body += ",\"display_pipeline\":\"rgb_double_full\"";
+#endif
   body += ",\"display_output_phase\":\"";
   body += ui.display_output_phase();
   const auto output_since = ui.display_output_since_us();
   body += "\",\"display_output_age_ms\":" + std::to_string(output_since > 0 ? std::max<int64_t>(0, current_us - output_since) / 1000 : 0);
+#if defined(PRINTSPHERE_AMOLED_SPI_TRACE)
+  const auto spi = bsp_amoled_spi_trace_snapshot();
+  body += ",\"amoled_spi\":{\"command\":\"";
+  body += spi.command;
+  body += "\",\"call\":\"";
+  body += spi.call;
+  body += "\",\"age_ms\":" + std::to_string(spi.age_ms);
+  body += ",\"color_submits\":" + std::to_string(spi.color_submits);
+  body += ",\"drains\":" + std::to_string(spi.drains);
+  body += ",\"failures\":" + std::to_string(spi.failures);
+  body += ",\"core_pinned\":";
+  body += spi.core_pinned ? "true}" : "false}";
+#endif
   body += ",\"power_mode\":" + std::to_string(static_cast<int>(ui.screen_power_mode()));
   body += ",\"scrolling\":";
   body += ui.is_page_transition_active() ? "true" : "false";
@@ -3163,6 +3194,18 @@ esp_err_t SetupPortal::handle_health(httpd_req_t* request) {
   body += ui.has_pending_snapshot() ? "true" : "false";
   body += ",\"dma_free_bytes\":" + std::to_string(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
   body += ",\"dma_largest_bytes\":" + std::to_string(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
+  body += ",\"visible_page\":" + std::to_string(ui.visible_page());
+  body += ",\"page_sampled_min_free_bytes\":[";
+  for (int page = 0; page <= Ui::kPageIdxLast; ++page) {
+    if (page) body += ',';
+    body += std::to_string(ui.sampled_free_min(page));
+  }
+  body += "],\"transition_sampled_min_free_bytes\":" +
+          std::to_string(ui.sampled_free_min(Ui::kTransitionSample));
+  constexpr uint32_t internal = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  body += ",\"internal_free_bytes\":" + std::to_string(heap_caps_get_free_size(internal));
+  body += ",\"internal_min_free_bytes\":" + std::to_string(heap_caps_get_minimum_free_size(internal));
+  body += ",\"internal_largest_bytes\":" + std::to_string(heap_caps_get_largest_free_block(internal));
   if (auto report = ui.performance_snapshot()) {
     body += ",\"window_ms\":" + std::to_string(report->window_ms);
     auto append_timing = [&](const char* name, const UiTimingSummary& timing) {
@@ -3176,6 +3219,8 @@ esp_err_t SetupPortal::handle_health(httpd_req_t* request) {
     append_timing("flush_wait", report->flush_wait);
     append_timing("widget_update", report->widget_update);
     append_timing("scroll_render_cycle", report->scroll_render_cycle);
+    append_timing("drag_frame_interval", report->drag_frame_interval);
+    append_timing("snap_frame_interval", report->snap_frame_interval);
   }
   body += "}";
   body += "}";
@@ -3214,7 +3259,7 @@ esp_err_t SetupPortal::handle_unlock(httpd_req_t* request) {
   }
 
   const uint64_t current_ms = now_ms();
-  bool unlocked = false;
+  std::string token;
   {
     std::lock_guard<std::recursive_mutex> lock(portal->access_mutex_);
     portal->prune_access_state_locked(current_ms);
@@ -3223,17 +3268,17 @@ esp_err_t SetupPortal::handle_unlock(httpd_req_t* request) {
       portal->session_expiry_ms_ = current_ms + kPortalSessionLifetimeMs;
       portal->unlock_pin_.clear();
       portal->unlock_pin_expiry_ms_ = 0;
-      unlocked = true;
+      token = portal->session_token_;
     }
   }
 
-  if (!unlocked) {
+  if (token.empty()) {
     return portal->send_locked_response(request);
   }
 
   const PortalAccessSnapshot access = portal->access_snapshot(true);
   const std::string session_cookie =
-      session_cookie_header(portal->session_token_,
+      session_cookie_header(token,
                             static_cast<uint32_t>(kPortalSessionLifetimeMs / 1000ULL));
   httpd_resp_set_hdr(request, "Set-Cookie", session_cookie.c_str());
 
@@ -3256,12 +3301,13 @@ esp_err_t SetupPortal::handle_session_extend(httpd_req_t* request) {
   }
 
   uint32_t remaining_s = 0;
+  std::string token;
   {
     const uint64_t current_ms = now_ms();
     std::lock_guard<std::recursive_mutex> lock(portal->access_mutex_);
     portal->prune_access_state_locked(current_ms);
     if (!portal->session_token_.empty()) {
-      // Locked session: extend the session token expiry
+      token = portal->session_token_;
       portal->session_expiry_ms_ += kPortalSessionExtendMs;
       remaining_s = remaining_seconds(portal->session_expiry_ms_, now_ms());
     } else if (portal->provisioning_grace_expiry_ms_ > current_ms) {
@@ -3272,18 +3318,9 @@ esp_err_t SetupPortal::handle_session_extend(httpd_req_t* request) {
     }
   }
 
-  if (!portal->session_token_.empty()) {
-    const std::string cookie = session_cookie_header(
-        portal->session_token_,
-        remaining_s > 0 ? remaining_s : 0);
-    httpd_resp_set_hdr(request, "Set-Cookie", cookie.c_str());
-  }
-
-  std::string body = "{\"status\":\"ok\",\"remaining_s\":";
-  body += std::to_string(remaining_s);
-  body += "}";
-  send_json(request, body);
-  return ESP_OK;
+  return portal::send_session_extension(token, remaining_s,
+      [request](const char* cookie) { return httpd_resp_set_hdr(request, "Set-Cookie", cookie); },
+      [request](const std::string& body) { return send_json(request, body); });
 }
 
 esp_err_t SetupPortal::handle_wifi_scan(httpd_req_t* request) {
@@ -3389,6 +3426,12 @@ esp_err_t SetupPortal::handle_config_get(httpd_req_t* request) {
   body += std::to_string(bat_policy_get.dim_brightness_percent);
   body += ",\"bat_off_enabled\":";
   body += bat_policy_get.screen_off_enabled ? "true" : "false";
+  body += ",\"bat_usb_ps\":";
+  body += bat_policy_get.usb_power_save_enabled ? "true" : "false";
+  body += ",\"bat_dim_timeout_idle\":" + std::to_string(bat_policy_get.dim_timeout_idle_s);
+  body += ",\"bat_dim_timeout_active\":" + std::to_string(bat_policy_get.dim_timeout_active_s);
+  body += ",\"bat_off_timeout_idle\":" + std::to_string(bat_policy_get.off_timeout_idle_s);
+  body += ",\"bat_off_timeout_active\":" + std::to_string(bat_policy_get.off_timeout_active_s);
   body += ",\"filament_wake\":";
   body += portal->config_store_.load_filament_wake_enabled() ? "true" : "false";
   body += ",\"filament_anim\":";
@@ -3426,17 +3469,34 @@ esp_err_t SetupPortal::handle_config_post(httpd_req_t* request) {
   const bool stored_portal_lock_enabled = portal->config_store_.load_portal_lock_enabled();
 
   const WifiCredentials wifi = merge_wifi_credentials({
-      .ssid = trim_copy(read_string_field(root, "wifi_ssid")),
+      .ssid = cJSON_HasObjectItem(root, "wifi_ssid") ? read_string_field(root, "wifi_ssid") : stored_wifi.ssid,
       .password = read_string_field(root, "wifi_password"),
   }, stored_wifi);
+  if (read_bool_field(root, "wifi_only", false)) {
+    cJSON_Delete(root);
+    if (!wifi.is_configured()) return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Wi-Fi SSID missing");
+    if (portal->config_store_.save_wifi_credentials(wifi) != ESP_OK)
+      return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Wi-Fi save failed");
+    if (!portal->schedule_reboot()) {
+      httpd_resp_set_status(request, "503 Service Unavailable");
+      return send_json(request, "{\"status\":\"saved\",\"rebooting\":false,\"error\":\"Manual restart required\"}");
+    }
+    return send_json(request, "{\"status\":\"saved\",\"rebooting\":true}");
+  }
 
   const BambuCloudCredentials cloud = merge_cloud_credentials({
-      .email = trim_copy(read_string_field(root, "cloud_email")),
+      .email = cJSON_HasObjectItem(root, "cloud_email")
+                   ? trim_copy(read_string_field(root, "cloud_email")) : stored_cloud.email,
       .password = read_string_field(root, "cloud_password"),
-      .region = parse_cloud_region(trim_copy(read_string_field(root, "cloud_region"))),
+      .region = cJSON_HasObjectItem(root, "cloud_region")
+                    ? parse_cloud_region(trim_copy(read_string_field(root, "cloud_region"))) : stored_cloud.region,
   }, stored_cloud);
-  const SourceMode source_mode = parse_source_mode_field(root);
-  const DisplayRotation display_rotation = parse_display_rotation_field(root);
+  const bool cloud_changed = cloud.email != stored_cloud.email || cloud.password != stored_cloud.password ||
+                             cloud.region != stored_cloud.region;
+  const SourceMode source_mode = cJSON_HasObjectItem(root, "source_mode") || cJSON_HasObjectItem(root, "state_source")
+      ? parse_source_mode_field(root) : portal->config_store_.load_source_mode();
+  const DisplayRotation display_rotation = cJSON_HasObjectItem(root, "display_rotation")
+      ? parse_display_rotation_field(root) : portal->config_store_.load_display_rotation();
   const bool portal_lock_enabled =
       read_bool_field(root, "portal_lock_enabled", stored_portal_lock_enabled);
   const bool filament_wake =
@@ -3444,68 +3504,35 @@ esp_err_t SetupPortal::handle_config_post(httpd_req_t* request) {
   const bool filament_anim =
       read_bool_field(root, "filament_anim", portal->config_store_.load_filament_anim_enabled());
 
-  const PrinterConnection printer = merge_printer_connection({
-      .host = trim_copy(read_string_field(root, "printer_host")),
-      .serial = trim_copy(read_string_field(root, "printer_serial")),
-      .access_code = trim_copy(read_string_field(root, "printer_access_code")),
-  }, stored_printer);
+  const PrinterConnection printer = portal::read_printer_connection(root, stored_printer);
 
   ArcColorScheme arc_colors = portal->config_store_.load_arc_color_scheme();
   const bool colors_valid = parse_arc_colors_from_json(root, &arc_colors);
 
-  const BatteryDisplayPolicy stored_bat_policy = portal->config_store_.load_battery_display_policy();
-  BatteryDisplayPolicy bat_policy_post;
-  bat_policy_post.dim_enabled = read_bool_field(root, "bat_dim_enabled", stored_bat_policy.dim_enabled);
-  bat_policy_post.screen_off_enabled = read_bool_field(root, "bat_off_enabled", stored_bat_policy.screen_off_enabled);
-  {
-    const std::string pct_str = trim_copy(read_string_field(root, "bat_dim_brightness"));
-    if (!pct_str.empty()) {
-      const long parsed = std::strtol(pct_str.c_str(), nullptr, 10);
-      bat_policy_post.dim_brightness_percent = (parsed >= 0 && parsed <= 100) ? static_cast<int>(parsed) : stored_bat_policy.dim_brightness_percent;
-    } else {
-      bat_policy_post.dim_brightness_percent = stored_bat_policy.dim_brightness_percent;
-    }
-  }
-  {
-    const auto read_bu = [&](const char* key, uint32_t fallback) -> uint32_t {
-      const cJSON* item = cJSON_GetObjectItemCaseSensitive(root, key);
-      if (cJSON_IsNumber(item)) {
-        const long v = static_cast<long>(item->valuedouble);
-        if (v >= 1 && v <= 3600) return static_cast<uint32_t>(v);
-      }
-      return fallback;
-    };
-    bat_policy_post.dim_timeout_idle_s   = read_bu("bat_dim_timeout_idle",   stored_bat_policy.dim_timeout_idle_s);
-    bat_policy_post.dim_timeout_active_s = read_bu("bat_dim_timeout_active", stored_bat_policy.dim_timeout_active_s);
-    bat_policy_post.off_timeout_idle_s   = read_bu("bat_off_timeout_idle",   stored_bat_policy.off_timeout_idle_s);
-    bat_policy_post.off_timeout_active_s = read_bu("bat_off_timeout_active", stored_bat_policy.off_timeout_active_s);
-    bat_policy_post.usb_power_save_enabled = read_bool_field(root, "bat_usb_ps", stored_bat_policy.usb_power_save_enabled);
-  }
-
+  const auto bat_policy_post = portal::battery_policy(root, portal->config_store_.load_battery_display_policy());
   cJSON_Delete(root);
 
   if (!colors_valid) {
     return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "invalid arc color value");
   }
 
-  const bool local_requires_complete_fields =
-      !printer.host.empty() || !printer.access_code.empty();
+  const bool local_changed = portal::has_local_edit(printer, stored_printer);
   const bool cloud_any = !cloud.email.empty() || !cloud.password.empty();
   const bool local_ready = printer.is_ready();
   const bool cloud_ready =
       cloud.is_configured() || can_reuse_cloud_session(cloud, stored_cloud, stored_cloud_access_token);
 
-  if (!local_ready && local_requires_complete_fields) {
+  if (!local_ready && local_changed) {
     return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "local printer fields incomplete");
   }
-  if (!cloud_ready && cloud_any) {
+  if (cloud_changed && !cloud_ready && cloud_any) {
     return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "cloud account fields incomplete");
   }
   if (!wifi.is_configured() && !local_ready && !cloud_ready) {
     return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST,
                                "configure Wi-Fi, cloud or local printer access");
   }
-  if (!printer.host.empty() && !is_valid_printer_host(printer.host)) {
+  if (local_changed && !is_valid_printer_host(printer.host)) {
     return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST,
                                "printer host must be full IPv4 or hostname");
   }
@@ -3518,9 +3545,15 @@ esp_err_t SetupPortal::handle_config_post(httpd_req_t* request) {
            static_cast<unsigned int>(printer.serial.size()),
            static_cast<unsigned int>(printer.access_code.size()));
 
-  ESP_RETURN_ON_ERROR(portal->config_store_.save_wifi_credentials(wifi), kTag, "save wifi failed");
-  ESP_RETURN_ON_ERROR(portal->config_store_.save_cloud_credentials(cloud), kTag,
-                      "save cloud failed");
+  if (local_changed) {
+    const auto err = portal->config_store_.save_printer_profile(local_profile(printer), true);
+    if (err != ESP_OK) return send_profile_error(request, err);
+  }
+  if ((wifi.ssid != stored_wifi.ssid || wifi.password != stored_wifi.password) &&
+      portal->config_store_.save_wifi_credentials(wifi) != ESP_OK)
+    return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Wi-Fi save failed");
+  if (cloud_changed && portal->config_store_.save_cloud_credentials(cloud) != ESP_OK)
+    return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, "Cloud save failed");
   ESP_RETURN_ON_ERROR(portal->config_store_.save_source_mode(source_mode), kTag,
                       "save source mode failed");
   ESP_RETURN_ON_ERROR(portal->config_store_.save_display_rotation(display_rotation), kTag,
@@ -3531,16 +3564,6 @@ esp_err_t SetupPortal::handle_config_post(httpd_req_t* request) {
                       "save filament wake failed");
   ESP_RETURN_ON_ERROR(portal->config_store_.save_filament_anim_enabled(filament_anim), kTag,
                       "save filament anim failed");
-  // Update active printer profile with form values
-  {
-    PrinterProfile profile = portal->config_store_.load_active_printer_profile();
-    if (!printer.serial.empty()) {
-      profile.serial = printer.serial;
-      profile.host = printer.host;
-      profile.access_code = printer.access_code;
-      portal->config_store_.save_printer_profile(profile);
-    }
-  }
   ESP_RETURN_ON_ERROR(portal->config_store_.save_arc_color_scheme(arc_colors), kTag,
                       "save arc colors failed");
   ESP_RETURN_ON_ERROR(portal->config_store_.save_battery_display_policy(bat_policy_post), kTag,
@@ -3682,32 +3705,7 @@ esp_err_t SetupPortal::handle_battery_display_post(httpd_req_t* request) {
     return parse_err;
   }
 
-  const BatteryDisplayPolicy stored = portal->config_store_.load_battery_display_policy();
-  BatteryDisplayPolicy policy;
-  policy.dim_enabled = read_bool_field(root, "bat_dim_enabled", stored.dim_enabled);
-  policy.screen_off_enabled = read_bool_field(root, "bat_off_enabled", stored.screen_off_enabled);
-  {
-    const std::string pct_str = trim_copy(read_string_field(root, "bat_dim_brightness"));
-    if (!pct_str.empty()) {
-      const long parsed = std::strtol(pct_str.c_str(), nullptr, 10);
-      policy.dim_brightness_percent = (parsed >= 0 && parsed <= 100) ? static_cast<int>(parsed) : stored.dim_brightness_percent;
-    } else {
-      policy.dim_brightness_percent = stored.dim_brightness_percent;
-    }
-  }
-  const auto read_bat_uint = [&](const char* key, uint32_t fallback) -> uint32_t {
-    const cJSON* item = cJSON_GetObjectItemCaseSensitive(root, key);
-    if (cJSON_IsNumber(item)) {
-      const long v = static_cast<long>(item->valuedouble);
-      if (v >= 1 && v <= 3600) return static_cast<uint32_t>(v);
-    }
-    return fallback;
-  };
-  policy.dim_timeout_idle_s   = read_bat_uint("bat_dim_timeout_idle",   stored.dim_timeout_idle_s);
-  policy.dim_timeout_active_s = read_bat_uint("bat_dim_timeout_active", stored.dim_timeout_active_s);
-  policy.off_timeout_idle_s   = read_bat_uint("bat_off_timeout_idle",   stored.off_timeout_idle_s);
-  policy.off_timeout_active_s = read_bat_uint("bat_off_timeout_active", stored.off_timeout_active_s);
-  policy.usb_power_save_enabled = read_bool_field(root, "bat_usb_ps", stored.usb_power_save_enabled);
+  const auto policy = portal::battery_policy(root, portal->config_store_.load_battery_display_policy());
   cJSON_Delete(root);
 
   ESP_LOGI(kTag, "Saving energy policy: dim=%s pct=%d dim_idle=%us dim_act=%us off=%s off_idle=%us off_act=%us usb_ps=%s",
@@ -4223,12 +4221,8 @@ esp_err_t SetupPortal::handle_local_connect(httpd_req_t* request) {
   }
 
   const PrinterConnection stored_printer = portal->config_store_.load_active_printer_profile().to_connection();
-  const PrinterConnection printer = merge_printer_connection({
-      .host = trim_copy(read_string_field(root, "printer_host")),
-      .serial = trim_copy(read_string_field(root, "printer_serial")),
-      .access_code = trim_copy(read_string_field(root, "printer_access_code")),
-  }, stored_printer);
-  const SourceMode source_mode = parse_source_mode_field(root);
+  const PrinterConnection printer = portal::read_printer_connection(root, stored_printer);
+  const SourceMode source_mode = portal->config_store_.load_source_mode();
   cJSON_Delete(root);
 
   if (!printer.is_ready()) {
@@ -4250,43 +4244,16 @@ esp_err_t SetupPortal::handle_local_connect(httpd_req_t* request) {
     return ESP_OK;
   }
 
-  ESP_RETURN_ON_ERROR(portal->config_store_.save_source_mode(source_mode), kTag,
-                      "save source mode failed");
-
-  // Upsert into multi-profile system
-  {
-    auto profiles = portal->config_store_.load_printer_profiles();
-    PrinterProfile profile;
-    bool found = false;
-    for (const auto& p : profiles) {
-      if (p.serial == printer.serial) { profile = p; found = true; break; }
-    }
-    if (!found) {
-      profile.index = static_cast<uint8_t>(profiles.size());
-    }
-    profile.serial = printer.serial;
-    profile.host = printer.host;
-    profile.access_code = printer.access_code;
-    if (profile.display_name.empty() || profile.model.empty() || !profile.cloud_bound) {
-      // Try to resolve model name from cloud device list
-      const auto cloud_devs = portal->cloud_client_.get_cloud_devices();
-      for (const auto& cd : cloud_devs) {
-        if (cd.serial == printer.serial) {
-          if (profile.display_name.empty()) {
-            profile.display_name = !cd.display_name.empty() ? cd.display_name : to_string(cd.model);
-          }
-          if (profile.model.empty()) {
-            profile.model = to_string(cd.model);
-          }
-          profile.cloud_bound = true;
-          break;
-        }
-      }
-    }
-    if (profile.index < kMaxPrinterProfiles) {
-      portal->config_store_.save_printer_profile(profile);
-      portal->config_store_.save_active_printer_index(profile.index);
-    }
+  auto profile = local_profile(printer);
+  for (const auto& device : portal->cloud_client_.get_cloud_devices()) {
+    if (device.serial != printer.serial) continue;
+    profile.cloud_bound = true;
+    break;
+  }
+  const auto saved = portal->config_store_.save_printer_profile(profile, true);
+  if (saved != ESP_OK) return send_profile_error(request, saved);
+  if (stored_printer.serial != printer.serial) {
+    portal->cloud_client_.configure(portal->config_store_.load_cloud_credentials(), printer.serial);
   }
   if (source_mode == SourceMode::kCloudOnly) {
     send_json(
@@ -4295,47 +4262,12 @@ esp_err_t SetupPortal::handle_local_connect(httpd_req_t* request) {
     return ESP_OK;
   }
 
-  const PrinterSnapshot before = portal->printer_client_.snapshot();
+  // configure() posts to the network workers. The browser polls /api/health.
   portal->printer_client_.configure(printer);
   portal->camera_client_.configure(printer);
-
-  PrinterSnapshot current = before;
-  for (int attempt = 0; attempt < 80; ++attempt) {
-    vTaskDelay(pdMS_TO_TICKS(100));
-    current = portal->printer_client_.snapshot();
-    if (current.connection == PrinterConnectionState::kOnline ||
-        current.connection == PrinterConnectionState::kError ||
-        current.local_configured != before.local_configured ||
-        current.detail != before.detail || current.stage != before.stage ||
-        current.resolved_serial != before.resolved_serial) {
-      break;
-    }
-  }
-
-  const bool local_pending = current.local_configured &&
-                             current.connection != PrinterConnectionState::kOnline &&
-                             current.connection != PrinterConnectionState::kError;
-  if (current.connection == PrinterConnectionState::kError) {
-    httpd_resp_set_status(request, "502 Bad Gateway");
-  }
-
-  std::string body = "{\"status\":\"";
-  if (current.connection == PrinterConnectionState::kOnline) {
-    body += "connected";
-  } else if (current.connection == PrinterConnectionState::kError) {
-    body += "error";
-  } else if (local_pending) {
-    body += "queued";
-  } else {
-    body += "saved";
-  }
-  body += "\",\"detail\":\"";
-  body += json_escape(current.detail);
-  body += "\"";
-  append_local_status_fields(&body, current, true);
-  body += "}";
-  send_json(request, body);
-  return ESP_OK;
+  httpd_resp_set_status(request, "202 Accepted");
+  return send_json(request, "{\"status\":\"queued\",\"detail\":\"Connecting to the local printer\","
+                            "\"local_connected\":false,\"local_error\":false,\"local_configured\":true}");
 }
 
 // ---------------------------------------------------------------------------
@@ -4347,8 +4279,8 @@ esp_err_t SetupPortal::handle_printers_get(httpd_req_t* request) {
   if (portal == nullptr) return ESP_FAIL;
   if (!portal->is_request_authorized(request)) return portal->send_locked_response(request);
 
-  const auto profiles = portal->config_store_.load_printer_profiles();
-  const uint8_t active_idx = portal->config_store_.load_active_printer_index();
+  uint8_t active_idx = 0;
+  const auto profiles = portal->config_store_.load_printer_profiles(&active_idx);
   const auto cloud_devices = portal->cloud_client_.get_cloud_devices();
 
   std::string body = "{\"active\":";
@@ -4369,6 +4301,8 @@ esp_err_t SetupPortal::handle_printers_get(httpd_req_t* request) {
     body += json_escape(p.model);
     body += "\",\"has_local\":";
     body += p.has_local_config() ? "true" : "false";
+    body += ",\"lan_disabled\":";
+    body += p.lan_disabled ? "true" : "false";
     body += ",\"cloud_bound\":";
     body += p.cloud_bound ? "true" : "false";
     body += "}";
@@ -4401,12 +4335,11 @@ esp_err_t SetupPortal::handle_printers_select(httpd_req_t* request) {
   esp_err_t parse_err = receive_json_body(request, &root);
   if (parse_err != ESP_OK) return parse_err;
 
-  const cJSON* index_item = cJSON_GetObjectItem(root, "index");
-  if (!cJSON_IsNumber(index_item)) {
+  uint8_t new_index = 0;
+  if (!portal::read_profile_index(root, new_index)) {
     cJSON_Delete(root);
-    return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "index field required");
+    return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "invalid profile index");
   }
-  const uint8_t new_index = static_cast<uint8_t>(cJSON_GetNumberValue(index_item));
   cJSON_Delete(root);
 
   const auto profiles = portal->config_store_.load_printer_profiles();
@@ -4420,8 +4353,8 @@ esp_err_t SetupPortal::handle_printers_select(httpd_req_t* request) {
     return ESP_OK;
   }
 
-  ESP_RETURN_ON_ERROR(portal->config_store_.save_active_printer_index(new_index), kTag,
-                      "save active printer failed");
+  const auto selected_err = portal->config_store_.save_active_printer_index(new_index);
+  if (selected_err != ESP_OK) return send_profile_error(request, selected_err);
 
   // Live-reconnect all clients
   const PrinterConnection conn = selected->to_connection();
@@ -4461,26 +4394,9 @@ esp_err_t SetupPortal::handle_printers_save(httpd_req_t* request) {
     return ESP_OK;
   }
 
-  // Check if a profile with this serial already exists — update it
-  auto profiles = portal->config_store_.load_printer_profiles();
+  if (!host.empty() && !is_valid_printer_host(host))
+    return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "Invalid printer host");
   PrinterProfile profile;
-  bool found = false;
-  for (const auto& p : profiles) {
-    if (p.serial == serial) {
-      profile = p;
-      found = true;
-      break;
-    }
-  }
-  if (!found) {
-    profile.index = static_cast<uint8_t>(profiles.size());
-    if (profile.index >= kMaxPrinterProfiles) {
-      httpd_resp_set_status(request, "507 Insufficient Storage");
-      send_json(request, "{\"error\":\"Maximum number of printer profiles reached\"}");
-      return ESP_OK;
-    }
-  }
-
   profile.serial = serial;
   if (!host.empty()) profile.host = host;
   if (!access_code.empty()) profile.access_code = access_code;
@@ -4494,11 +4410,12 @@ esp_err_t SetupPortal::handle_printers_save(httpd_req_t* request) {
       if (cd.serial == serial) { profile.cloud_bound = true; break; }
     }
   }
-  ESP_RETURN_ON_ERROR(portal->config_store_.save_printer_profile(profile), kTag,
-                      "save printer profile failed");
+  uint8_t index = 0;
+  const auto err = portal->config_store_.save_printer_profile(profile, false, &index);
+  if (err != ESP_OK) return send_profile_error(request, err);
 
   std::string body = "{\"status\":\"saved\",\"index\":";
-  body += std::to_string(profile.index);
+  body += std::to_string(index);
   body += "}";
   send_json(request, body);
   return ESP_OK;
@@ -4513,41 +4430,23 @@ esp_err_t SetupPortal::handle_printers_delete(httpd_req_t* request) {
   esp_err_t parse_err = receive_json_body(request, &root);
   if (parse_err != ESP_OK) return parse_err;
 
-  const cJSON* index_item = cJSON_GetObjectItem(root, "index");
-  if (!cJSON_IsNumber(index_item)) {
+  uint8_t del_index = 0;
+  if (!portal::read_profile_index(root, del_index)) {
     cJSON_Delete(root);
-    return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "index field required");
+    return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "invalid profile index");
   }
-  const uint8_t del_index = static_cast<uint8_t>(cJSON_GetNumberValue(index_item));
   cJSON_Delete(root);
 
   const uint8_t active_idx = portal->config_store_.load_active_printer_index();
   const esp_err_t err = portal->config_store_.delete_printer_profile(del_index);
-  if (err != ESP_OK) {
-    httpd_resp_set_status(request, "404 Not Found");
-    send_json(request, "{\"error\":\"Profile not found\"}");
-    return ESP_OK;
-  }
+  if (err != ESP_OK) return send_profile_error(request, err);
 
-  // If the deleted profile was the active one, clear legacy config and disconnect clients
   if (del_index == active_idx) {
-    const PrinterConnection empty_conn;
-    portal->printer_client_.configure(empty_conn);
-    portal->camera_client_.configure(empty_conn);
-    // Reconfigure cloud to drop the serial binding
-    const BambuCloudCredentials cloud_creds = portal->config_store_.load_cloud_credentials();
-    portal->cloud_client_.configure(cloud_creds, "");
-    // Switch active to first remaining profile if any
-    const auto remaining = portal->config_store_.load_printer_profiles();
-    if (!remaining.empty()) {
-      portal->config_store_.save_active_printer_index(remaining.front().index);
-      const PrinterConnection new_conn = remaining.front().to_connection();
-      if (new_conn.is_ready()) {
-        portal->printer_client_.configure(new_conn);
-        portal->camera_client_.configure(new_conn);
-      }
-      portal->cloud_client_.configure(cloud_creds, remaining.front().serial);
-    }
+    // Deletion and fallback selection are persisted by one NVS write.
+    const auto active = portal->config_store_.load_active_printer_profile().to_connection();
+    portal->printer_client_.configure(active);
+    portal->camera_client_.configure(active);
+    portal->cloud_client_.configure(portal->config_store_.load_cloud_credentials(), active.serial);
   }
 
   send_json(request, "{\"status\":\"deleted\"}");
@@ -4563,39 +4462,23 @@ esp_err_t SetupPortal::handle_printers_clear_local(httpd_req_t* request) {
   esp_err_t parse_err = receive_json_body(request, &root);
   if (parse_err != ESP_OK) return parse_err;
 
-  const cJSON* index_item = cJSON_GetObjectItem(root, "index");
-  if (!cJSON_IsNumber(index_item)) {
+  uint8_t idx = 0;
+  if (!portal::read_profile_index(root, idx)) {
     cJSON_Delete(root);
-    return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "index field required");
+    return httpd_resp_send_err(request, HTTPD_400_BAD_REQUEST, "invalid profile index");
   }
-  const uint8_t idx = static_cast<uint8_t>(cJSON_GetNumberValue(index_item));
+  const bool automatic = read_bool_field(root, "automatic", false);
   cJSON_Delete(root);
 
-  auto profiles = portal->config_store_.load_printer_profiles();
-  PrinterProfile* target = nullptr;
-  for (auto& p : profiles) {
-    if (p.index == idx) { target = &p; break; }
+  const auto err = portal->config_store_.set_lan_discovery(idx, automatic);
+  if (err != ESP_OK) return send_profile_error(request, err);
+  if (idx == portal->config_store_.load_active_printer_index()) {
+    const auto active = portal->config_store_.load_active_printer_profile().to_connection();
+    portal->printer_client_.configure(active);
+    portal->camera_client_.configure(active);
   }
-  if (target == nullptr) {
-    httpd_resp_set_status(request, "404 Not Found");
-    send_json(request, "{\"error\":\"Profile not found\"}");
-    return ESP_OK;
-  }
-
-  target->host.clear();
-  target->access_code.clear();
-  portal->config_store_.save_printer_profile(*target);
-
-  // If this is the active profile, disconnect local clients
-  const uint8_t active_idx = portal->config_store_.load_active_printer_index();
-  if (idx == active_idx) {
-    const PrinterConnection empty_conn;
-    portal->printer_client_.configure(empty_conn);
-    portal->camera_client_.configure(empty_conn);
-  }
-
-  send_json(request, "{\"status\":\"local_cleared\"}");
-  return ESP_OK;
+  if (automatic) portal->cloud_client_.request_reload_from_store();
+  return send_json(request, automatic ? "{\"status\":\"automatic\"}" : "{\"status\":\"local_cleared\"}");
 }
 
 esp_err_t SetupPortal::handle_ota_upload(httpd_req_t* request) {
@@ -4633,7 +4516,9 @@ esp_err_t SetupPortal::handle_ota_upload(httpd_req_t* request) {
   ESP_LOGI(kTag, "OTA upload: %d bytes -> partition '%s'", total, update_partition->label);
 
   esp_ota_handle_t ota_handle = 0;
-  esp_err_t err = esp_ota_begin(update_partition, static_cast<size_t>(total), &ota_handle);
+  // Erase sectors as sequential data arrives. A bulk erase can starve IDLE0
+  // before the HTTP task reaches its first receive.
+  esp_err_t err = esp_ota_begin(update_partition, OTA_WITH_SEQUENTIAL_WRITES, &ota_handle);
   if (err != ESP_OK) {
     ESP_LOGE(kTag, "esp_ota_begin failed: %s", esp_err_to_name(err));
     httpd_resp_set_status(request, "500 Internal Server Error");
@@ -4651,6 +4536,7 @@ esp_err_t SetupPortal::handle_ota_upload(httpd_req_t* request) {
   }
 
   int received = 0;
+  uint64_t last_yield_ms = now_ms();
   while (received < total) {
     const int to_recv = std::min(static_cast<int>(kOtaBufSize), total - received);
     const int ret = httpd_req_recv(request, buf.get(), to_recv);
@@ -4668,6 +4554,7 @@ esp_err_t SetupPortal::handle_ota_upload(httpd_req_t* request) {
       return ESP_OK;
     }
     received += ret;
+    yield_during_ota(last_yield_ms);
   }
 
   err = esp_ota_end(ota_handle);
@@ -4707,16 +4594,20 @@ esp_err_t SetupPortal::handle_ota_upload(httpd_req_t* request) {
 }
 
 bool SetupPortal::schedule_reboot() {
-  const bool started = start_task_once(reboot_requested_, reboot_mutex_, [this] {
-    return xTaskCreate(&SetupPortal::reboot_task, "portal_reboot", 2048, this, 4, nullptr) == pdPASS;
+  const bool started = start_task_once(reboot_requested_, reboot_mutex_, [] {
+    // Defer the restart to the existing timer task so HTTP can finish its reply.
+    esp_timer_create_args_t args = {};
+    args.callback = [](void*) { esp_restart(); };
+    args.dispatch_method = ESP_TIMER_TASK;
+    args.name = "portal_reboot";
+    esp_timer_handle_t timer = nullptr;
+    if (esp_timer_create(&args, &timer) != ESP_OK) return false;
+    if (esp_timer_start_once(timer, 1500000) == ESP_OK) return true;
+    esp_timer_delete(timer);
+    return false;
   });
-  if (!started) ESP_LOGE(kTag, "Unable to create reboot task");
+  if (!started) ESP_LOGE(kTag, "Unable to schedule restart");
   return started;
-}
-
-void SetupPortal::reboot_task(void*) {
-  vTaskDelay(pdMS_TO_TICKS(1500));
-  esp_restart();
 }
 
 esp_err_t SetupPortal::handle_ota_url(httpd_req_t* request) {
@@ -4818,23 +4709,7 @@ esp_err_t SetupPortal::handle_ota_status(httpd_req_t* request) {
     error = portal->ota_url_status_.error;
   }
 
-  const char* state_str = "idle";
-  switch (state) {
-    case OtaUrlState::kDownloading: state_str = "downloading"; break;
-    case OtaUrlState::kDone:        state_str = "done";        break;
-    case OtaUrlState::kFailed:      state_str = "failed";      break;
-    default: break;
-  }
-
-  std::string body = "{\"state\":\"";
-  body += state_str;
-  body += "\",\"progress\":";
-  body += std::to_string(progress);
-  body += ",\"error\":\"";
-  body += json_escape(error);
-  body += "\"}";
-  send_json(request, body);
-  return ESP_OK;
+  return send_json(request, portal::ota_status_json(state, progress, error));
 }
 
 void SetupPortal::ota_url_task(void* context) {
@@ -4869,16 +4744,16 @@ void SetupPortal::ota_url_task(void* context) {
       portal->ota_url_status_.state = OtaUrlState::kFailed;
       portal->ota_url_status_.error = esp_err_to_name(err);
     }
-    portal->ota_in_progress_ = false;
-    lease.keep_until_reboot();
     return;
   }
 
+  uint64_t last_yield_ms = now_ms();
   while (true) {
     err = esp_https_ota_perform(ota_handle);
     if (err != ESP_ERR_HTTPS_OTA_IN_PROGRESS) {
       break;
     }
+    yield_during_ota(last_yield_ms);
     const int len_read = esp_https_ota_get_image_len_read(ota_handle);
     const int total = esp_https_ota_get_image_size(ota_handle);
     if (total > 0) {
@@ -4896,8 +4771,6 @@ void SetupPortal::ota_url_task(void* context) {
       portal->ota_url_status_.error = (err != ESP_OK)
           ? std::string(esp_err_to_name(err)) : std::string("Incomplete download");
     }
-    portal->ota_in_progress_ = false;
-    lease.keep_until_reboot();
     return;
   }
 
@@ -4908,8 +4781,6 @@ void SetupPortal::ota_url_task(void* context) {
     { std::lock_guard<std::mutex> lock(portal->ota_url_mutex_);
       portal->ota_url_status_.state = OtaUrlState::kFailed;
       portal->ota_url_status_.error = "Firmware is for a different board or partition layout"; }
-    portal->ota_in_progress_ = false;
-    lease.keep_until_reboot();
     return;
   }
   err = esp_https_ota_finish(ota_handle);
@@ -4921,19 +4792,17 @@ void SetupPortal::ota_url_task(void* context) {
       portal->ota_url_status_.error =
           std::string("Firmware validation failed: ") + esp_err_to_name(err);
     }
-    portal->ota_in_progress_ = false;
-    lease.keep_until_reboot();
     return;
   }
 
   ESP_LOGI(kTag, "OTA URL complete, scheduling reboot");
   lease.keep_until_reboot();
-  const bool restarting=portal->schedule_reboot();
+  const bool restarting = portal->schedule_reboot();
   {
     std::lock_guard<std::mutex> lock(portal->ota_url_mutex_);
     portal->ota_url_status_.state = restarting ? OtaUrlState::kDone : OtaUrlState::kRestartRequired;
     portal->ota_url_status_.progress_percent = 100;
-    if(!restarting) portal->ota_url_status_.error = "Firmware installed. Restart the device manually.";
+    if (!restarting) portal->ota_url_status_.error = "Firmware installed. Restart the device manually.";
   }
   }();
   vTaskDelete(nullptr);

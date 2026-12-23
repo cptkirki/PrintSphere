@@ -8,6 +8,7 @@
 
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
+#include "printsphere/improv_frame.hpp"
 
 namespace printsphere {
 
@@ -26,15 +27,11 @@ class SerialProvisioner {
 
  private:
   enum class Transport : uint8_t { kUart, kUsbSerialJtag };
-  struct Parser {
-    std::array<uint8_t, 265> bytes{};
-    size_t length = 0;
-  };
+  using Parser = improv::Parser;
 
   static void task_entry(void* context);
   void task();
   void process_byte(Parser& parser, Transport transport, uint8_t byte);
-  void process_packet(Transport transport, const uint8_t* packet, size_t packet_length);
   void process_rpc(Transport transport, const uint8_t* data, size_t data_length);
 
   void send_state(Transport transport);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -10,8 +11,10 @@
 #include "lvgl.h"
 #include "esp_err.h"
 #include "printsphere/config_store.hpp"
+#include "printsphere/command_tracker.hpp"
 #include "printsphere/display_power.hpp"
 #include "printsphere/latest_mailbox.hpp"
+#include "printsphere/pager_motion.hpp"
 #include "printsphere/ui_performance.hpp"
 #include "printsphere/printer_state.hpp"
 
@@ -36,7 +39,21 @@ class Ui {
   void set_display_rotation(DisplayRotation rotation);
   esp_err_t initialize();
   void set_arc_color_scheme(const ArcColorScheme& colors);
-  void apply_snapshot(const PrinterSnapshot& snapshot);
+  void apply_snapshot(PrinterSnapshot snapshot);
+  int visible_page() const { return active_page_snapshot_.load(); }
+  static constexpr int kTransitionSample = kPageIdxLast + 1;
+  // Single writer (Application). Keep one sampled low-water mark per page,
+  // with transitions separate so a swipe is not attributed to either page.
+  void record_internal_free(uint32_t bytes) {
+    const int page = is_page_transition_active() ? kTransitionSample : visible_page();
+    if (page < 0 || page > kTransitionSample) return;
+    auto& low = free_by_page_[page];
+    const uint32_t previous = low.load(std::memory_order_relaxed);
+    if (!previous || bytes + 1 < previous) low.store(bytes + 1, std::memory_order_relaxed);
+  }
+  int32_t sampled_free_min(int page) const {
+    return static_cast<int32_t>(free_by_page_[page].load(std::memory_order_relaxed)) - 1;
+  }
   // keep_awake: hard wake-lock (provisioning / camera page / page transition) —
   //             blocks both dimming and screen-off.
   // print_active: selects the "during print" timeouts instead of the idle
@@ -67,16 +84,10 @@ class Ui {
                                bool pin_active, const std::string& pin_code,
                                uint32_t pin_remaining_s, uint32_t session_remaining_s);
   bool consume_camera_refresh_request();
-  bool consume_chamber_light_toggle_request();
-  bool has_chamber_light_toggle_request() const { return chamber_light_toggle_requested_.load(); }
-  // Pause / resume / stop buttons on the preview page set this request.
-  // Application::loop polls it every iteration and dispatches via the LAN /
-  // Cloud client. Returns kNone when no command pending. Consuming clears
-  // the request atomically.
-  PrintCommand consume_print_command_request();
-  bool has_print_command_request() const {
-    return print_command_request_.load() != static_cast<uint8_t>(PrintCommand::kNone);
-  }
+  std::optional<PrinterCommand> consume_command();
+  bool has_command() const { return command_waiting_.load(); }
+  bool consume_click() { return click_.exchange(false); }
+  bool has_click() const { return click_.load(); }
   bool consume_portal_unlock_request();
 
   struct PrinterCardInfo {
@@ -94,14 +105,17 @@ class Ui {
   void request_wake_display();
   bool has_wake_display_request() const { return wake_display_requested_.load(); }
   bool has_snapshot_refresh_request() const { return snapshot_refresh_requested_.load(); }
+  void acknowledge_snapshot_refresh() { snapshot_refresh_requested_.store(false); }
   bool has_pending_snapshot() const { return static_cast<bool>(snapshot_mailbox_.peek()); }
   std::shared_ptr<const UiPerformanceSnapshot> performance_snapshot() const { return performance_mailbox_.peek(); }
-  UiWorkPhase work_phase() const { return power_io_since_us_.load() ? UiWorkPhase::kPower : work_phase_.load(); }
-  int64_t work_phase_since_us() const {
-    const auto power = power_io_since_us_.load();
-    return power ? power : work_phase_since_us_.load();
+  UiWorkPhase work_phase() const { return work_phase_.load(); }
+  int64_t work_phase_since_us() const { return work_phase_since_us_.load(); }
+  int64_t power_io_since_us() const { return power_io_since_us_.load(); }
+  int64_t last_worker_us() const { return last_worker_us_.load(); }
+  bool standby_confirmed() const {
+    return screen_power_mode_ == ScreenPowerMode::kOff && display_worker_paused_;
   }
-  int64_t last_frame_us() const { return last_frame_us_.load(); }
+  int64_t last_frame_us() const;
   const char* display_output_phase() const;
   int64_t display_output_since_us() const;
 
@@ -114,7 +128,7 @@ class Ui {
   void set_work_phase(UiWorkPhase phase);
   void publish_performance_locked(int64_t now_us);
   void apply_ring_visual_locked(const PrinterSnapshot& snapshot);
-  void apply_snapshot_locked(const PrinterSnapshot& snapshot, bool force_ring_refresh,
+  void apply_snapshot_locked(const PrinterSnapshot& snapshot,
                              std::shared_ptr<std::vector<uint8_t>> pre_decoded_raw = nullptr,
                              const lv_image_dsc_t* pre_decoded_dsc = nullptr);
   bool ensure_preview_image_loaded_locked(
@@ -122,13 +136,14 @@ class Ui {
       std::shared_ptr<std::vector<uint8_t>> pre_decoded_raw = nullptr,
       const lv_image_dsc_t* pre_decoded_dsc = nullptr);
   void release_preview_image_locked();
+  void set_camera_frame_locked(const CameraFramePtr& frame);
   void apply_page_visibility();
-  void apply_logo_visibility();
   void update_page_availability_locked(const PrinterSnapshot& snapshot);
   void note_activity(bool wake_display);
   bool apply_brightness_policy(ScreenPowerMode mode);
   void set_pager_scroll_locked(bool locked);
   void set_active_page(int page);
+  void settle_pager(int page);
   void publish_page_state_snapshot();
   int clamp_enabled_page(int page) const;
   int next_enabled_page(int page, int direction) const;
@@ -189,7 +204,7 @@ class Ui {
   std::atomic<int> pending_printer_switch_{-1};
 
   void rebuild_printer_cards_locked(const std::vector<PrinterCardInfo>& cards);
-  void apply_page0_parallax();
+  void update_pager_overlay();
   static void printer_card_click_cb(lv_event_t* event);
 
   // --- AMS pages (page indices 1..kMaxAmsUnits) ---
@@ -287,8 +302,6 @@ class Ui {
   bool preview_image_visible_ = false;
   bool preview_text_image_mode_ = false;
   bool camera_page_available_ = true;
-  bool camera_image_visible_ = false;
-  bool camera_text_image_mode_ = false;
   bool nozzle_aux_visible_ = false;
   bool bed_aux_visible_ = false;
   bool ring_animation_active_ = false;
@@ -300,17 +313,16 @@ class Ui {
   bool show_eta_ = false;
   uint8_t active_ring_anim_kind_ = 0;
   uint32_t pulse_base_hex_ = 0;
-  bool pulse_both_parts_ = false;
   lv_coord_t gesture_start_x_ = 0;
   lv_coord_t gesture_start_y_ = 0;
   int gesture_start_brightness_ = 80;
   int active_page_ = 0;
-  // Page the current swipe gesture started on; used for the page-advance
-  // threshold decision when the finger is released (handle_pager_event).
+  PagerMotion pager_motion_{};
+  bool dragging_pager_ = false;
   int scroll_origin_page_ = 0;
   std::atomic<int> active_page_snapshot_{0};
   std::atomic<bool> page_scrolling_snapshot_{false};
-  int last_parallax_clamped_ = -1;
+  int last_overlay_opacity_ = -1;
   ArcColorScheme arc_colors_{};
   uint32_t last_accent_hex_ = 0;
   uint32_t last_ring_main_hex_ = UINT32_MAX;
@@ -321,20 +333,18 @@ class Ui {
   std::atomic<ScreenPowerMode> screen_power_mode_{ScreenPowerMode::kAwake};
   std::atomic<bool> wake_display_requested_{false};
   bool display_worker_paused_ = false; // application task owns transitions
-  std::string last_ui_status_;
-  bool last_print_active_ = false;
   std::string last_diag_status_;
   std::string last_diag_detail_;
   std::string last_diag_stage_;
   lv_image_dsc_t preview_image_dsc_{};
   std::shared_ptr<std::vector<uint8_t>> last_preview_blob_{};
   std::shared_ptr<std::vector<uint8_t>> last_preview_raw_{};
-  lv_image_dsc_t camera_image_dscs_[2]{};
-  std::shared_ptr<std::vector<uint8_t>> camera_blobs_[2]{};
+  struct CameraSlot {
+    CameraFramePtr frame;
+    lv_image_dsc_t image{};
+  };
+  CameraSlot camera_slots_[2]{};
   uint8_t active_camera_slot_ = 0;
-  bool camera_slot_initialized_ = false;
-  uint16_t last_camera_width_ = 0;
-  uint16_t last_camera_height_ = 0;
   bool logo_clickable_ = false;
   bool logo_recolor_enabled_ = false;
   uint32_t logo_recolor_hex_ = 0;
@@ -352,8 +362,13 @@ class Ui {
   std::string portal_overlay_detail_text_;
   mutable std::mutex camera_refresh_mutex_{};
   bool camera_refresh_requested_ = false;
-  std::atomic<bool> chamber_light_toggle_requested_{false};
-  std::atomic<uint8_t> print_command_request_{static_cast<uint8_t>(PrintCommand::kNone)};
+  void submit_command(PrintCommand action, std::optional<bool> light = {});
+  std::mutex command_mutex_;
+  PrinterCommand pressed_{};
+  std::optional<PrinterCommand> command_;
+  std::atomic<bool> command_waiting_{false}, click_{false};
+  std::atomic<int64_t> last_worker_us_{0};
+  std::array<std::atomic<uint32_t>, kTransitionSample + 1> free_by_page_{};
   std::atomic<bool> portal_unlock_requested_{false};
   struct PreparedSnapshot {
     PrinterSnapshot snapshot;
@@ -378,12 +393,18 @@ class Ui {
   lv_timer_t* update_timer_ = nullptr;
   LatestMailbox<UiPerformanceSnapshot> performance_mailbox_;
   UiTimingAccumulator render_timing_, flush_timing_, flush_wait_timing_, update_timing_, scroll_timing_;
+  UiTimingAccumulator drag_interval_, snap_interval_;
+  int64_t last_scroll_frame_us_ = 0;
+  bool scroll_frame_pending_ = false;
   int64_t performance_window_us_ = 0, render_started_us_ = 0, flush_started_us_ = 0, flush_wait_started_us_ = 0;
   bool render_was_scrolling_ = false;
   std::atomic<UiWorkPhase> work_phase_{UiWorkPhase::kIdle};
   std::atomic<int64_t> work_phase_since_us_{0}, last_frame_us_{0};
   std::atomic<int64_t> power_io_since_us_{0};
-  PrinterSnapshot last_snapshot_{};
+  // LVGL keeps the immutable message until the next handoff. No second
+  // copy of the snapshot's strings or HMS list is needed on the worker.
+  std::shared_ptr<const PreparedSnapshot> displayed_ = std::make_shared<PreparedSnapshot>();
+  const PrinterSnapshot& displayed() const { return displayed_->snapshot; }
   DisplayRotation display_rotation_ = DisplayRotation::k0;
   BatteryDisplayPolicy battery_display_policy_{};
 };

@@ -1,4 +1,4 @@
-﻿# domain	code	models	message
+# domain	code	models	message
 E	03004000	-	Z axis homing failed; the task has been stopped.
 E	03004001	-	The printer timed out waiting for the nozzle to cool down before homing.
 E	03004002	-	Auto Bed Leveling failed; the task has been stopped.

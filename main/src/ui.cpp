@@ -23,7 +23,24 @@
 namespace {
 std::atomic<unsigned> display_output_phase{0};
 std::atomic<int64_t> display_output_since{0};
+#if defined(ESP_PLATFORM) && defined(PRINTSPHERE_HW_VARIANT_AMOLED_1_75)
+std::atomic<int64_t> last_dma_frame_us{0};
+#endif
 }
+
+#if defined(ESP_PLATFORM) && defined(PRINTSPHERE_HW_VARIANT_AMOLED_1_75)
+// A completed LVGL render may still be queued or dropped by async TE.
+// Only the final successful SPI drain counts for OTA boot validation.
+extern "C" void printsphere_dma_frame_done(void) {
+  last_dma_frame_us.store(esp_timer_get_time(), std::memory_order_relaxed);
+}
+int64_t printsphere::Ui::last_frame_us() const {
+  return last_dma_frame_us.load(std::memory_order_relaxed);
+}
+#else
+int64_t printsphere::Ui::last_frame_us() const { return last_frame_us_.load(); }
+#endif
+
 extern "C" void printsphere_display_trace(unsigned phase) {
   display_output_since.store(esp_timer_get_time(), std::memory_order_relaxed);
   display_output_phase.store(phase, std::memory_order_relaxed);
@@ -31,7 +48,8 @@ extern "C" void printsphere_display_trace(unsigned phase) {
 
 const char* printsphere::Ui::display_output_phase() const {
   constexpr const char* names[] = {"idle", "prepare", "te_wait", "panel_submit",
-                                  "tx_completion", "dma_drain", "dma_submit"};
+                                  "tx_completion", "dma_drain", "dma_submit",
+                                  "rgb_wait", "rgb_timeout"};
   const auto phase = ::display_output_phase.load(std::memory_order_relaxed);
   return phase < sizeof(names)/sizeof(names[0]) ? names[phase] : "unknown";
 }
@@ -84,14 +102,8 @@ constexpr int kPage2PreviewYOffset = -12;
 constexpr int kPage2NoteWithImageY = 138;
 constexpr int kPage2SubnoteWithImageY = 188;
 #endif
-constexpr int kPage3CameraWidth = 400;
-constexpr int kPage3CameraHeight = 224;
 constexpr int kPage3CameraYOffset = 0;
 constexpr int kPage3NoteWithImageY = 150;
-constexpr int kPage3SubnoteWithImageY = 182;
-// Status text shown above the camera JPEG when an image is loaded.
-// Image is 224 high and centered at y=0, so its top is ~y=-112; the
-// status sits above with comfortable breathing room.
 constexpr int kPage3StatusAboveImageY = -138;
 constexpr int kAuxTempRowY = 28;
 constexpr int kSwipeThresholdPx = 24;
@@ -101,8 +113,6 @@ constexpr int kRotatedVisualOffsetX = 0;
 constexpr int kRotatedVisualOffsetY = 0;
 constexpr int kManualMinBrightnessPercent = 4;
 constexpr uint8_t kRingPulseDepthPercent = 55U;
-constexpr int32_t kParallaxTitleMaxY = -18;
-constexpr int32_t kParallaxCardsMaxY = -8;
 constexpr uint32_t kBatteryDimTimeoutIdleMs = 20000U;
 constexpr uint32_t kBatteryOffTimeoutIdleMs = 60000U;
 constexpr uint32_t kBatteryDimTimeoutActiveMs = 30000U;
@@ -139,90 +149,23 @@ constexpr char kMdiBattery80[] = "\xF3\xB0\x82\x81";
 constexpr char kMdiBattery90[] = "\xF3\xB0\x82\x82";
 constexpr char kMdiBattery100[] = "\xF3\xB0\x81\xB9";
 
+// Only bootstrap acquires the adapter mutex. Runtime work runs on the
+// LVGL worker and exposes its phase via Ui::work_phase().
 class LvglLockGuard {
  public:
-  explicit LvglLockGuard(uint32_t timeout_ms, const char* caller = "?")
-      : caller_(caller) {
-    const uint32_t before = esp_log_timestamp();
-    locked_ = bsp_display_lock(timeout_ms) == ESP_OK;
-    const uint32_t wait_ms = esp_log_timestamp() - before;
-    if (!locked_) {
-      ESP_LOGW(kTag, "LVGL lock FAILED after %lums (timeout=%lu, caller=%s) "
-               "heap_int=%lu heap_dma=%lu",
-               (unsigned long)wait_ms, (unsigned long)timeout_ms, caller_,
-               (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-               (unsigned long)heap_caps_get_free_size(MALLOC_CAP_DMA));
-      lock_fail_count_++;
-      if (lock_fail_count_ >= 5 && (lock_fail_count_ % 10) == 0) {
-        ESP_LOGE(kTag, "LVGL lock failed %lu times consecutively — worker task may be stuck",
-                 (unsigned long)lock_fail_count_);
-      }
-    } else {
-      acquire_seq_ = ++total_acquires_;
-      previous_active_ = active_;
-      active_ = this;
-      if (lock_fail_count_ > 0) {
-        ESP_LOGI(kTag, "LVGL lock recovered after %lu failures (wait=%lums, caller=%s)",
-                 (unsigned long)lock_fail_count_, (unsigned long)wait_ms, caller_);
-      }
-      lock_fail_count_ = 0;
-      if (wait_ms > 150) {
-        ESP_LOGW(kTag, "LVGL lock waited %lums (caller=%s)",
-                 (unsigned long)wait_ms, caller_);
-      }
-    }
-    acquired_ts_ = esp_log_timestamp();
+  LvglLockGuard(uint32_t timeout_ms, const char* caller)
+      : locked_(bsp_display_lock(timeout_ms) == ESP_OK) {
+    if (!locked_) ESP_LOGE(kTag, "LVGL bootstrap lock failed (%s)", caller);
   }
-
+  LvglLockGuard(const LvglLockGuard&) = delete;
+  LvglLockGuard& operator=(const LvglLockGuard&) = delete;
   ~LvglLockGuard() {
-    if (locked_) {
-      const uint32_t held_ms = esp_log_timestamp() - acquired_ts_;
-      const char* last_phase = phase_;
-      const uint32_t since_phase = phase_ts_ != 0 ? (esp_log_timestamp() - phase_ts_) : 0;
-      active_ = previous_active_;
-      bsp_display_unlock();
-      if (held_ms > 80) {
-        ESP_LOGW(kTag,
-                 "LVGL lock held %lums (caller=%s seq=%lu phase=%s phase_ms=%lu)",
-                 (unsigned long)held_ms, caller_, (unsigned long)acquire_seq_,
-                 last_phase != nullptr ? last_phase : "-",
-                 (unsigned long)since_phase);
-      }
-    }
+    if (locked_) bsp_display_unlock();
   }
-
-  void mark_phase(const char* phase) {
-    phase_ = phase;
-    phase_ts_ = esp_log_timestamp();
-  }
-
-  // Annotate the currently active guard from anywhere underneath it.
-  static void note_phase(const char* phase) {
-    if (active_ != nullptr) {
-      active_->mark_phase(phase);
-    }
-  }
-
   bool locked() const { return locked_; }
-
-  static uint32_t lock_fail_count_;
-  static uint32_t total_acquires_;
-
  private:
-  const char* caller_ = "?";
-  const char* phase_ = nullptr;
-  uint32_t acquired_ts_ = 0;
-  uint32_t phase_ts_ = 0;
-  uint32_t acquire_seq_ = 0;
-  bool locked_ = false;
-  LvglLockGuard* previous_active_ = nullptr;
-
-  static thread_local LvglLockGuard* active_;
+  bool locked_;
 };
-
-uint32_t LvglLockGuard::lock_fail_count_ = 0;
-uint32_t LvglLockGuard::total_acquires_ = 0;
-thread_local LvglLockGuard* LvglLockGuard::active_ = nullptr;
 
 const char* ram_region(const void* ptr) {
   if (ptr == nullptr) {
@@ -569,24 +512,6 @@ bool decode_preview_png(const std::shared_ptr<std::vector<uint8_t>>& encoded_blo
   return true;
 }
 
-bool configure_camera_rgb565(const std::shared_ptr<std::vector<uint8_t>>& decoded_blob,
-                             uint16_t width, uint16_t height, lv_image_dsc_t* image_dsc) {
-  if (!decoded_blob || decoded_blob->empty() || image_dsc == nullptr || width == 0U || height == 0U) {
-    return false;
-  }
-
-  std::memset(image_dsc, 0, sizeof(*image_dsc));
-  image_dsc->header.magic = LV_IMAGE_HEADER_MAGIC;
-  image_dsc->header.cf = LV_COLOR_FORMAT_RGB565;
-  image_dsc->header.flags = 0;
-  image_dsc->header.w = width;
-  image_dsc->header.h = height;
-  image_dsc->header.stride = static_cast<uint16_t>(width * sizeof(uint16_t));
-  image_dsc->data_size = static_cast<uint32_t>(decoded_blob->size());
-  image_dsc->data = decoded_blob->data();
-  return true;
-}
-
 uint32_t scale_color(uint32_t color, uint16_t scale_0_to_255) {
   const uint8_t r = static_cast<uint8_t>((color >> 16) & 0xFF);
   const uint8_t g = static_cast<uint8_t>((color >> 8) & 0xFF);
@@ -627,6 +552,8 @@ uint32_t ams_ui_signature(const PrinterSnapshot& snapshot) {
 
   for (uint8_t u = 0; u < snapshot.ams->count && u < kMaxAmsUnits; ++u) {
     const AmsUnitInfo& unit = snapshot.ams->units[u];
+    hash = hash_mix(hash, unit.present);
+    hash = hash_mix(hash, unit.protocol_id);
     hash = hash_mix(hash, unit.humidity_pct < 0 ? 0xFFFFFFFFU : static_cast<uint32_t>(unit.humidity_pct));
     hash = hash_mix(hash, static_cast<uint32_t>(std::lround(unit.temperature_c * 10.0f)));
     for (int i = 0; i < kMaxAmsTrays; ++i) {
@@ -666,7 +593,6 @@ enum class RingAnimKind : uint8_t {
   kFilamentLoad,   // Arc value sweeps 0→100, repeat
   kFilamentUnload, // Arc value sweeps 100→0, repeat
   kPulseBoth,      // Both MAIN & INDICATOR color pulse
-  kPulseIndicator, // Only INDICATOR color pulses
   // kAmbientSweep removed — caused excessive LVGL redraws
 };
 
@@ -1076,7 +1002,7 @@ std::string preview_note_text(const PrinterSnapshot& snapshot) {
   if (snapshot.preview_blob && !snapshot.preview_blob->empty()) {
     return {};  // note hidden when cover is loaded — title takes over
   }
-  if (!snapshot.preview_url.empty()) {
+  if (snapshot.has_preview_url) {
     return "Loading cloud cover";
   }
   if (snapshot.connection == PrinterConnectionState::kWaitingForCredentials) {
@@ -1122,7 +1048,7 @@ std::string preview_subnote_text(const PrinterSnapshot& snapshot) {
 }
 
 std::string camera_note_text(const PrinterSnapshot& snapshot) {
-  if (snapshot.camera_blob && !snapshot.camera_blob->empty()) {
+  if (snapshot.camera_blob) {
     // The camera header shares its position with the global battery overlay.
     // Prefer the battery state whenever a battery is installed (including
     // charging); on USB-only power the header instead shows the print status.
@@ -1141,7 +1067,7 @@ std::string camera_note_text(const PrinterSnapshot& snapshot) {
 }
 
 std::string camera_subnote_text(const PrinterSnapshot& snapshot) {
-  if (snapshot.camera_blob && !snapshot.camera_blob->empty()) {
+  if (snapshot.camera_blob) {
     // Image is loaded: show layer progress below the snapshot so the cam page
     // carries the print-in-progress info that the dashboard usually owns.
     if (snapshot.total_layers > 0 || snapshot.current_layer > 0) {
@@ -1159,6 +1085,7 @@ std::string camera_subnote_text(const PrinterSnapshot& snapshot) {
 }
 
 const char* mdi_battery_symbol(const PrinterSnapshot& snapshot) {
+  if (!snapshot.battery_percent_known) return kMdiBatteryAlert;
   if (!snapshot.usb_present && snapshot.battery_percent == 0U && !snapshot.charging) {
     return kMdiBatteryAlert;
   }
@@ -1194,6 +1121,7 @@ std::string battery_icon_text(const PrinterSnapshot& snapshot) {
 }
 
 std::string battery_pct_text(const PrinterSnapshot& snapshot) {
+  if (!snapshot.battery_percent_known) return "--%";
   if (!snapshot.usb_present && snapshot.battery_percent == 0U && !snapshot.charging) {
     return "--%";
   }
@@ -1252,13 +1180,16 @@ esp_err_t Ui::initialize() {
 
   bsp_display_cfg_t display_cfg = {
       .lv_adapter_cfg = []() {
-        // Same defaults as ESP_LV_ADAPTER_DEFAULT_CONFIG(), with callbacks
-        // explicitly zeroed to avoid -Wmissing-field-initializers in 0.5.3.
+        // Keep adapter defaults except for core affinity and power management.
         return esp_lv_adapter_config_t{
             .task_stack_size = ESP_LV_ADAPTER_DEFAULT_STACK_SIZE,
             .task_priority = ESP_LV_ADAPTER_DEFAULT_TASK_PRIORITY,
+#if defined(PRINTSPHERE_AMOLED_SPI_CORE)
+            .task_core_id = PRINTSPHERE_AMOLED_SPI_CORE,
+#else
             // Pin LVGL render task to core 1 so WiFi/BT on core 0 can't interrupt rendering.
             .task_core_id = 1,
+#endif
             .tick_period_ms = ESP_LV_ADAPTER_DEFAULT_TICK_PERIOD_MS,
             .task_min_delay_ms = ESP_LV_ADAPTER_DEFAULT_TASK_MIN_DELAY_MS,
             .task_max_delay_ms = ESP_LV_ADAPTER_DEFAULT_TASK_MAX_DELAY_MS,
@@ -1278,12 +1209,8 @@ esp_err_t Ui::initialize() {
       // showing LVGL's in-progress updates on screen.
       .tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_DOUBLE_FULL,
 #else
-      // AMOLED 1.75 (CO5300 QSPI) has a TE line: TE_SYNC + single PSRAM buffer
-      // is the validated combo (see April 2026 notes). DOUBLE_FULL is rejected
-      // by this panel path and would fall back to NONE + double buffer, which
-      // starved internal DRAM and broke mbedTLS handshakes. The adapter's TE
-      // wait is deadline-bounded, so a missed TE pulse can no longer deadlock
-      // the LVGL worker.
+      // CO5300 QSPI uses the TE pin. The BSP selects the sync or async TE
+      // pipeline. DOUBLE_FULL is a different mode for RGB panels.
       .tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_TE_SYNC,
 #endif
       .touch_flags = {
@@ -1311,26 +1238,6 @@ esp_err_t Ui::initialize() {
   if (!apply_brightness_policy(ScreenPowerMode::kAwake)) return ESP_FAIL;
   ESP_RETURN_ON_ERROR(build_dashboard(), kTag, "build_dashboard failed");
 
-  // With LV_SCROLL_SNAP_NONE the pager decelerates freely after finger release.
-  // scroll_throw=90 shrinks velocity to ~10% per tick, reaching zero in ~3 ticks
-  // (~30 ms). SCROLL_END fires almost immediately and handle_pager_event()
-  // launches a single ease-out snap animation to the nearest page — no
-  // competing LVGL snap animations.
-  {
-    LvglLockGuard lock(250, "configure_input");
-    if (!lock.locked()) return ESP_ERR_TIMEOUT;
-    lv_indev_t* indev = lv_indev_get_next(nullptr);
-    while (indev != nullptr) {
-      if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
-        lv_indev_set_scroll_throw(indev, 90);
-        break;
-      }
-      indev = lv_indev_get_next(indev);
-    }
-  }
-
-  // Ambient sweep timer removed — only pulse/filament animations remain (driven by lv_anim_t).
-
   initialized_ = true;
   ESP_LOGI(kTag, "UI ready with YAML-style pager layout (rotation=%s)",
            to_string(display_rotation_));
@@ -1348,14 +1255,23 @@ bool Ui::consume_camera_refresh_request() {
   return requested;
 }
 
-bool Ui::consume_chamber_light_toggle_request() {
-  return chamber_light_toggle_requested_.exchange(false);
+std::optional<PrinterCommand> Ui::consume_command() {
+  if (!command_waiting_) return {};
+  std::lock_guard<std::mutex> lock(command_mutex_);
+  command_waiting_ = false;
+  auto result = std::move(command_);
+  command_.reset();
+  return result;
 }
 
-PrintCommand Ui::consume_print_command_request() {
-  const uint8_t value =
-      print_command_request_.exchange(static_cast<uint8_t>(PrintCommand::kNone));
-  return static_cast<PrintCommand>(value);
+void Ui::submit_command(PrintCommand action, std::optional<bool> light) {
+  if (displayed().command_pending || command_waiting_) return;
+  pressed_.action = action;
+  pressed_.light = light;
+  std::lock_guard<std::mutex> lock(command_mutex_);
+  command_ = std::move(pressed_);
+  command_waiting_ = true;
+  click_ = true;
 }
 
 bool Ui::consume_portal_unlock_request() {
@@ -1377,10 +1293,10 @@ void Ui::set_portal_access_state(bool lock_enabled, bool request_authorized,
 
 void Ui::compute_portal_texts_locked() {
   const bool provisioning_context =
-      last_snapshot_.setup_ap_active ||
-      last_snapshot_.connection == PrinterConnectionState::kWaitingForCredentials;
+      displayed().setup_ap_active ||
+      displayed().connection == PrinterConnectionState::kWaitingForCredentials;
   const bool station_portal_available =
-      !last_snapshot_.setup_ap_active && last_snapshot_.wifi_connected && !last_snapshot_.wifi_ip.empty();
+      !displayed().setup_ap_active && displayed().wifi_connected && !displayed().wifi_ip.empty();
 
   if (portal_pin_active_) {
     portal_hint_text_ = portal_request_authorized_ ? "Web Config PIN active on the display"
@@ -1402,12 +1318,12 @@ void Ui::compute_portal_texts_locked() {
       portal_hint_text_.clear();
     } else if (!portal_lock_enabled_) {
       portal_hint_text_ =
-          station_portal_available ? ("Open " + last_snapshot_.wifi_ip) : "Web Config open";
+          station_portal_available ? ("Open " + displayed().wifi_ip) : "Web Config open";
     } else if (portal_hint_boot_ms_ != 0 &&
                static_cast<uint64_t>(esp_timer_get_time() / 1000ULL) <
                    portal_hint_boot_ms_ + kPortalHintIntroMs) {
       portal_hint_text_ = station_portal_available
-                              ? ("Open " + last_snapshot_.wifi_ip + " | Hold for PIN")
+                              ? ("Open " + displayed().wifi_ip + " | Hold for PIN")
                               : "Hold for PIN";
     } else {
       portal_hint_text_.clear();
@@ -1421,6 +1337,7 @@ void Ui::compute_portal_texts_locked() {
 
 void Ui::printer_card_click_cb(lv_event_t* event) {
   auto* self = static_cast<Ui*>(lv_event_get_user_data(event));
+  if (self->scrolling_) return;
   lv_obj_t* target = static_cast<lv_obj_t*>(lv_event_get_target(event));
   for (const auto& cw : self->page0_cards_) {
     if (cw.card == target) {
@@ -1436,59 +1353,20 @@ int Ui::consume_printer_switch_request() {
   return pending_printer_switch_.exchange(-1);
 }
 
-void Ui::apply_page0_parallax() {
-  if (page0_title_ == nullptr || page0_card_list_ == nullptr || pager_ == nullptr) {
-    return;
-  }
-
-  int scroll_x = lv_obj_get_scroll_x(pager_);
-  if (scroll_x < 0) scroll_x = 0;
-
-  const int page_w = board::kDisplayWidth;
-  const int clamped = (scroll_x > page_w) ? page_w : scroll_x;
-  if (clamped == last_parallax_clamped_) {
-    return;
-  }
-  last_parallax_clamped_ = clamped;
-
-  // Page 0 content: fade out + shift up as we scroll away
-  const int32_t title_y = static_cast<int32_t>(kParallaxTitleMaxY * clamped / page_w);
-  const int32_t cards_y = static_cast<int32_t>(kParallaxCardsMaxY * clamped / page_w);
-  const lv_opa_t page0_opa = static_cast<lv_opa_t>(255 - 255 * clamped / page_w);
-
-  lv_obj_set_style_translate_y(page0_title_, title_y, 0);
-  lv_obj_set_style_translate_y(page0_card_list_, cards_y, 0);
-  // NOTE: lv_obj_set_style_opa() on large containers forces LVGL to render the entire
-  // widget tree into a temporary offscreen layer before blending it at the given opacity.
-  // With LV_DRAW_LAYER_SIMPLE_BUF_SIZE=24KB on a 466px-wide display that means ~14 layer
-  // passes for the card list alone — triggered every LV_EVENT_SCROLL. This reduces scroll
-  // fps to ~4. Use only translate_y for the parallax shift; no opa on large containers.
-  if (page0_empty_note_ != nullptr) {
-    // empty_note is a single small label — opa is cheap here
-    lv_obj_set_style_opa(page0_empty_note_, page0_opa, 0);
-  }
-
-  // Overlay (arc, progress, battery): fade in as we leave page 0
-  const lv_opa_t overlay_opa = static_cast<lv_opa_t>(255 * clamped / page_w);
-
-  // fixed_overlay_ contains the full-screen arc (466×466 px).  Setting opa to any
-  // fractional value forces LVGL to render the entire widget tree into a 24 KB
-  // offscreen-layer buffer → ~18 layer-passes per scroll event → measurable stutter.
-  // Instead we snap to binary visibility: hidden while page 0 dominates, fully
-  // opaque once we cross the midpoint toward page 1.  Exactly 0 and LV_OPA_COVER
-  // are both "fully decided" → LVGL skips the layer path entirely.
-  if (clamped < page_w / 2) {
-    set_hidden(fixed_overlay_, true);
-  } else {
-    set_hidden(fixed_overlay_, false);
-    lv_obj_set_style_opa(fixed_overlay_, LV_OPA_COVER, 0);
-  }
-
-  // Small text labels: opa fade is cheap (entire label fits in the 24 KB layer buffer
-  // in a single pass), so the visual cross-fade is worth keeping.
-  lv_obj_set_style_opa(progress_label_, overlay_opa, 0);
-  lv_obj_set_style_opa(battery_icon_label_, overlay_opa, 0);
-  lv_obj_set_style_opa(battery_pct_label_, overlay_opa, 0);
+void Ui::update_pager_overlay() {
+  // Moving titles or lists via translate_y dirties the flex layout every
+  // frame. Keep the whole printer page glued to the finger. Only the fixed
+  // ring and progress text fade, directly on their draw styles.
+  if (!status_arc_ || !progress_label_) return;
+  const int width = board::kDisplayWidth;
+  const int x = std::clamp<int>(lv_obj_get_scroll_x(pager_), 0, width);
+  const int opacity = x * LV_OPA_COVER / width;
+  if (opacity == last_overlay_opacity_) return;
+  last_overlay_opacity_ = opacity;
+  const auto opa = static_cast<lv_opa_t>(opacity);
+  lv_obj_set_style_arc_opa(status_arc_, opa, LV_PART_MAIN);
+  lv_obj_set_style_arc_opa(status_arc_, opa, LV_PART_INDICATOR);
+  lv_obj_set_style_text_opa(progress_label_, opa, 0);
 }
 
 void Ui::update_printer_cards(const std::vector<PrinterCardInfo>& cards) {
@@ -1566,22 +1444,18 @@ void Ui::rebuild_printer_cards_locked(const std::vector<PrinterCardInfo>& cards)
   const lv_font_t* font_detail = &montserrat_14;
 
   for (const auto& info : cards) {
-    // Card container — glasmorphism-lite: semi-transparent bg + shadow elevation
+    // Opaque equivalents over the black screen avoid blending every swipe.
     lv_obj_t* card = lv_obj_create(page0_card_list_);
     lv_obj_set_size(card, 340, LV_SIZE_CONTENT);
     lv_obj_set_style_min_height(card, 72, 0);
-    lv_obj_set_style_bg_color(card, lv_color_hex(0x1E1E1E), 0);
-    lv_obj_set_style_bg_opa(card, 195, 0);
+    lv_obj_set_style_bg_color(card, lv_color_hex(0x171717), 0);
+    lv_obj_set_style_bg_opa(card, LV_OPA_COVER, 0);
     lv_obj_set_style_radius(card, 16, 0);
     lv_obj_set_style_pad_all(card, 12, 0);
     lv_obj_set_style_pad_row(card, 2, 0);
     lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_bg_color(card, lv_color_hex(0x29353B), LV_STATE_PRESSED);
-    // Shadow for 3D depth on OLED
-    lv_obj_set_style_shadow_width(card, 20, 0);
-    lv_obj_set_style_shadow_color(card, lv_color_hex(0x000000), 0);
-    lv_obj_set_style_shadow_opa(card, LV_OPA_50, 0);
-    lv_obj_set_style_shadow_offset_y(card, 6, 0);
+    lv_obj_set_style_bg_color(card, lv_color_hex(0x1F292D), LV_STATE_PRESSED);
+    lv_obj_set_style_shadow_width(card, 0, 0);
 
     if (info.active) {
       lv_obj_set_style_border_color(card, lv_color_hex(0x00CC66), 0);
@@ -1647,11 +1521,10 @@ void Ui::rebuild_printer_cards_locked(const std::vector<PrinterCardInfo>& cards)
   }
 }
 
-void Ui::apply_snapshot(const PrinterSnapshot& snapshot) {
+void Ui::apply_snapshot(PrinterSnapshot snapshot) {
   if (!initialized_) {
     return;
   }
-  snapshot_refresh_requested_ = false;
   // Only application-owned data is read here. All LVGL state/caches are owned
   // by its task; the renderer receives an immutable prepared message.
   if (prepared_preview_source_.get() != snapshot.preview_blob.get()) {
@@ -1665,8 +1538,9 @@ void Ui::apply_snapshot(const PrinterSnapshot& snapshot) {
     if (!decode_preview_png(snapshot.preview_blob, &prepared_preview_raw_, &prepared_preview_dsc_))
       preview_decode_retry_us_ = esp_timer_get_time() + 5000000;
   }
+  if (!snapshot.camera_page_available) snapshot.camera_blob.reset();
   auto prepared = std::make_shared<PreparedSnapshot>();
-  prepared->snapshot = snapshot;
+  prepared->snapshot = std::move(snapshot);
   prepared->preview_raw = prepared_preview_raw_;
   prepared->preview_dsc = prepared_preview_dsc_;
   snapshot_mailbox_.publish(std::move(prepared));
@@ -1678,6 +1552,7 @@ void Ui::set_work_phase(UiWorkPhase phase) {
 }
 
 void Ui::process_updates_locked() {
+  last_worker_us_ = esp_timer_get_time();
   if (scrolling_) {
     if (lv_obj_is_scrolling(pager_)) return;
     for (auto* input = lv_indev_get_next(nullptr); input; input = lv_indev_get_next(input)) {
@@ -1685,9 +1560,11 @@ void Ui::process_updates_locked() {
           lv_indev_get_type(input) == LV_INDEV_TYPE_POINTER &&
           lv_indev_get_state(input) == LV_INDEV_STATE_PRESSED) return;
     }
-    // LVGL can cancel a snap before its first tick without emitting SCROLL_END.
-    // Settle the pager and reapply the last snapshot to restart its ring.
-    set_active_page(nearest_enabled_page_for_scroll());
+    // Grabbing a glide and letting go without dragging has no scroll-end
+    // event. Ease to the closest page from the exact position we stopped at.
+    dragging_pager_ = false;
+    settle_pager(nearest_enabled_page_for_scroll());
+    if (scrolling_) return;
   }
   bool update = render_refresh_pending_;
   if (auto colors = colors_mailbox_.take()) { arc_colors_ = *colors; update = true; }
@@ -1702,12 +1579,12 @@ void Ui::process_updates_locked() {
     update = true;
   }
   auto prepared = snapshot_mailbox_.take();
-  if (prepared) { last_snapshot_ = prepared->snapshot; update = true; }
+  if (prepared) { displayed_ = prepared; update = true; }
   if (update) {
     render_refresh_pending_ = false;
     const int64_t began = esp_timer_get_time();
     set_work_phase(UiWorkPhase::kWidgets);
-    apply_snapshot_locked(last_snapshot_, false,
+    apply_snapshot_locked(displayed(),
         prepared ? prepared->preview_raw : nullptr,
         prepared ? &prepared->preview_dsc : nullptr);
     update_timing_.add(esp_timer_get_time() - began);
@@ -1732,9 +1609,12 @@ void Ui::publish_performance_locked(int64_t now_us) {
   report.flush_wait = flush_wait_timing_.summary();
   report.widget_update = update_timing_.summary();
   report.scroll_render_cycle = scroll_timing_.summary();
+  report.drag_frame_interval = drag_interval_.summary();
+  report.snap_frame_interval = snap_interval_.summary();
   performance_mailbox_.publish(std::make_shared<const UiPerformanceSnapshot>(report));
   render_timing_ = {}; flush_timing_ = {}; flush_wait_timing_ = {};
   update_timing_ = {}; scroll_timing_ = {};
+  drag_interval_ = {}; snap_interval_ = {};
   performance_window_us_ = now_us;
 }
 
@@ -1758,6 +1638,16 @@ void Ui::performance_event_cb(lv_event_t* event) {
         const auto duration = now - ui->render_started_us_;
         ui->render_timing_.add(duration);
         if (ui->render_was_scrolling_) ui->scroll_timing_.add(duration);
+        if (ui->scroll_frame_pending_) {
+          // Measure actual intervals, including time between render calls.
+          // Several input events can contribute to one displayed position.
+          if (ui->last_scroll_frame_us_) {
+            auto& intervals = ui->dragging_pager_ ? ui->drag_interval_ : ui->snap_interval_;
+            intervals.add(now - ui->last_scroll_frame_us_);
+          }
+          ui->last_scroll_frame_us_ = now;
+          ui->scroll_frame_pending_ = false;
+        }
         ui->render_started_us_ = 0;
         ui->last_frame_us_ = now;
       }
@@ -1814,13 +1704,11 @@ void Ui::apply_ring_visual_locked(const PrinterSnapshot& snapshot) {
         lv_anim_start(&a);
         break;
       }
-      case RingAnimKind::kPulseBoth:
-      case RingAnimKind::kPulseIndicator: {
+      case RingAnimKind::kPulseBoth: {
         const uint16_t depth = static_cast<uint16_t>(
             std::min<uint32_t>(kRingPulseDepthPercent, 100U) * 255U / 100U);
         const int32_t min_scale = static_cast<int32_t>(255 > depth ? 255 - depth : 0);
         pulse_base_hex_ = ring.pulse_base_hex;
-        pulse_both_parts_ = (ring.anim_kind == RingAnimKind::kPulseBoth);
         lv_anim_t a;
         lv_anim_init(&a);
         lv_anim_set_var(&a, this);
@@ -1836,10 +1724,8 @@ void Ui::apply_ring_visual_locked(const PrinterSnapshot& snapshot) {
       case RingAnimKind::kNone:
         break;
     }
-  } else if (ring.anim_kind == RingAnimKind::kPulseBoth ||
-             ring.anim_kind == RingAnimKind::kPulseIndicator) {
+  } else if (ring.anim_kind == RingAnimKind::kPulseBoth) {
     pulse_base_hex_ = ring.pulse_base_hex;
-    pulse_both_parts_ = (ring.anim_kind == RingAnimKind::kPulseBoth);
   }
 
   // --- Apply static properties ---
@@ -1851,8 +1737,7 @@ void Ui::apply_ring_visual_locked(const PrinterSnapshot& snapshot) {
     }
   }
 
-  if (ring.anim_kind != RingAnimKind::kPulseBoth &&
-      ring.anim_kind != RingAnimKind::kPulseIndicator) {
+  if (ring.anim_kind != RingAnimKind::kPulseBoth) {
     if (last_ring_main_hex_ != ring.main_hex) {
       lv_obj_set_style_arc_color(status_arc_, lv_color_hex(ring.main_hex), LV_PART_MAIN);
       last_ring_main_hex_ = ring.main_hex;
@@ -1916,35 +1801,55 @@ void Ui::release_preview_image_locked() {
   std::memset(&preview_image_dsc_, 0, sizeof(preview_image_dsc_));
 }
 
-void Ui::apply_snapshot_locked(const PrinterSnapshot& snapshot, bool force_ring_refresh,
+void Ui::set_camera_frame_locked(const CameraFramePtr& frame) {
+  const auto& current = camera_slots_[active_camera_slot_];
+  if (current.frame == frame) return;
+
+  if (!frame) {
+    lv_image_set_src(page3_image_, nullptr);
+    for (auto& slot : camera_slots_) {
+      if (slot.frame) lv_image_cache_drop(&slot.image);
+      slot = {};
+    }
+    lv_obj_align(page3_note_, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_align(page3_subnote_, LV_ALIGN_CENTER, 0, 28);
+    return;
+  }
+
+  if (!current.frame) {
+    lv_obj_align(page3_note_, LV_ALIGN_CENTER, 0, kPage3StatusAboveImageY);
+    lv_obj_align(page3_subnote_, LV_ALIGN_CENTER, 0, kPage3NoteWithImageY);
+  }
+  // LVGL caches by descriptor address. Evict the inactive slot before
+  // replacing its pixels, keeping the previous frame alive through the swap.
+  active_camera_slot_ ^= 1U;
+  auto& slot = camera_slots_[active_camera_slot_];
+  if (slot.frame) lv_image_cache_drop(&slot.image);
+  slot.frame = frame;
+  slot.image.header.magic = LV_IMAGE_HEADER_MAGIC;
+  slot.image.header.cf = LV_COLOR_FORMAT_RGB565;
+  slot.image.header.w = CameraFrame::kWidth;
+  slot.image.header.h = CameraFrame::kHeight;
+  slot.image.header.stride = CameraFrame::kWidth * sizeof(uint16_t);
+  slot.image.data_size = CameraFrame::kBytes;
+  slot.image.data = frame->pixels;
+  lv_image_set_src(page3_image_, &slot.image);
+}
+
+void Ui::apply_snapshot_locked(const PrinterSnapshot& snapshot,
                                std::shared_ptr<std::vector<uint8_t>> pre_decoded_raw,
                                const lv_image_dsc_t* pre_decoded_dsc) {
-  LvglLockGuard::note_phase("enter");
   update_page_availability_locked(snapshot);
-
-  bool wake_due_to_state_change = false;
-  if (!snapshot.ui_status.empty() && snapshot.ui_status != last_ui_status_) {
-    wake_due_to_state_change = true;
-    last_ui_status_ = snapshot.ui_status;
-  }
-  if (snapshot.print_active != last_print_active_) {
-    wake_due_to_state_change = true;
-    last_print_active_ = snapshot.print_active;
-  }
-  if (wake_due_to_state_change) {
-    note_activity(true);
-  }
 
   const int progress = std::clamp(static_cast<int>(snapshot.progress_percent + 0.5f), 0, 100);
 
   // Always apply ring visual — it manages lv_anim transitions internally
   // and only restarts animations when the kind actually changes.
-  LvglLockGuard::note_phase("ring_visual");
   apply_ring_visual_locked(snapshot);
 
-  LvglLockGuard::note_phase("labels");
   char progress_buffer[8] = {};
-  std::snprintf(progress_buffer, sizeof(progress_buffer), "%d%%", progress);
+  std::snprintf(progress_buffer, sizeof(progress_buffer), "%d%%%s", progress,
+                snapshot.metrics_stale ? "*" : "");
   set_label_text_if_changed(progress_label_, progress_buffer);
   const std::string status_text = lifecycle_label(snapshot);
   set_label_text_if_changed(status_label_, status_text);
@@ -2010,7 +1915,6 @@ void Ui::apply_snapshot_locked(const PrinterSnapshot& snapshot, bool force_ring_
   // and avoids the redundant clock-glyph + clock-time stutter.
   set_hidden(remaining_prefix_label_, show_eta_);
 
-  LvglLockGuard::note_phase("temps");
   char temp_buffer[24] = {};
   const bool is_dual_nozzle = snapshot.active_nozzle_index >= 0;
   const char* active_prefix = is_dual_nozzle ? (snapshot.active_nozzle_index == 1 ? "L " : "R ") : "";
@@ -2060,13 +1964,10 @@ void Ui::apply_snapshot_locked(const PrinterSnapshot& snapshot, bool force_ring_
   set_label_text_if_changed(battery_pct_label_, show_battery ? battery_pct : "");
 
   // --- AMS page rendering ---
-  LvglLockGuard::note_phase("ams");
   const uint8_t ams_count = snapshot.ams ? snapshot.ams->count : 0;
   const uint32_t ams_signature = ams_ui_signature(snapshot);
-  const bool ams_visible = scrolling_ ||
-      (active_page_ >= kPageIdxAmsFirst && active_page_ <= kPageIdxAmsLast);
-  const bool render_ams =
-      ams_visible && ams_signature != last_rendered_ams_signature_;
+  // Fill a new AMS page while idle, before dragging it into the viewport.
+  const bool render_ams = ams_signature != last_rendered_ams_signature_;
   if (ams_count > 0 && render_ams) {
     last_rendered_ams_signature_ = ams_signature;
     compute_ams_tray_errors(snapshot);
@@ -2096,7 +1997,6 @@ void Ui::apply_snapshot_locked(const PrinterSnapshot& snapshot, bool force_ring_
     apply_ams_error_pulse_locked();
   }
 
-  LvglLockGuard::note_phase("preview_text");
   const std::string preview_note = preview_note_text(snapshot);
   const std::string preview_subnote = preview_subnote_text(snapshot);
   const std::string camera_note = camera_note_text(snapshot);
@@ -2106,11 +2006,12 @@ void Ui::apply_snapshot_locked(const PrinterSnapshot& snapshot, bool force_ring_
     const bool preview_blob_changed = last_preview_blob_.get() != snapshot.preview_blob.get();
     last_preview_blob_ = snapshot.preview_blob;
     if (active_page_ == kPageIdxPreview) {
-      LvglLockGuard::note_phase("preview_image_load");
       has_preview_image = ensure_preview_image_loaded_locked(
           preview_blob_changed, std::move(pre_decoded_raw), pre_decoded_dsc);
     } else if (preview_blob_changed) {
       release_preview_image_locked();
+    } else {
+      has_preview_image = last_preview_raw_ && !last_preview_raw_->empty();
     }
   } else {
     if (last_preview_blob_ || last_preview_raw_) {
@@ -2143,7 +2044,7 @@ void Ui::apply_snapshot_locked(const PrinterSnapshot& snapshot, bool force_ring_
   // and on the preview page it competes with large image redraws under the
   // display lock. Use a static dotted title instead.
   {
-    const bool image_title = active_page_ == kPageIdxPreview && has_page2_image;
+    const bool image_title = has_page2_image;
     const lv_label_long_mode_t desired = image_title ? LV_LABEL_LONG_DOT : LV_LABEL_LONG_WRAP;
     if (lv_label_get_long_mode(page2_subnote_) != desired) {
       lv_label_set_long_mode(page2_subnote_, desired);
@@ -2152,74 +2053,7 @@ void Ui::apply_snapshot_locked(const PrinterSnapshot& snapshot, bool force_ring_
 
   update_print_buttons_locked(snapshot);
 
-  LvglLockGuard::note_phase("camera");
-  bool has_camera_image =
-      camera_slot_initialized_ && camera_blobs_[active_camera_slot_] &&
-      !camera_blobs_[active_camera_slot_]->empty();
-  if (snapshot.camera_blob && !snapshot.camera_blob->empty() && snapshot.camera_width > 0U &&
-      snapshot.camera_height > 0U) {
-    const bool camera_blob_changed =
-        !camera_slot_initialized_ || camera_blobs_[active_camera_slot_].get() != snapshot.camera_blob.get();
-    if (camera_blob_changed ||
-        last_camera_width_ != snapshot.camera_width || last_camera_height_ != snapshot.camera_height) {
-      const uint8_t next_slot =
-          camera_slot_initialized_ ? static_cast<uint8_t>((active_camera_slot_ + 1U) % 2U) : 0U;
-      log_blob_diag("ui camera incoming rgb565", snapshot.camera_blob);
-      lv_image_cache_drop(&camera_image_dscs_[next_slot]);
-      log_heap_diag("ui camera after cache drop");
-      lv_image_dsc_t next_dsc = {};
-      if (configure_camera_rgb565(snapshot.camera_blob, snapshot.camera_width, snapshot.camera_height,
-                                  &next_dsc)) {
-        camera_blobs_[next_slot] = snapshot.camera_blob;
-        camera_image_dscs_[next_slot] = next_dsc;
-        active_camera_slot_ = next_slot;
-        camera_slot_initialized_ = true;
-        last_camera_width_ = snapshot.camera_width;
-        last_camera_height_ = snapshot.camera_height;
-        lv_image_set_src(page3_image_, &camera_image_dscs_[active_camera_slot_]);
-        log_heap_diag("ui camera after lv_image_set_src");
-      } else {
-        camera_blobs_[next_slot].reset();
-        std::memset(&camera_image_dscs_[next_slot], 0, sizeof(camera_image_dscs_[next_slot]));
-        if (!camera_slot_initialized_) {
-          active_camera_slot_ = 0;
-        }
-        last_camera_width_ = 0;
-        last_camera_height_ = 0;
-      }
-    }
-    has_camera_image =
-        camera_slot_initialized_ && camera_blobs_[active_camera_slot_] &&
-        !camera_blobs_[active_camera_slot_]->empty();
-  } else {
-    if (camera_slot_initialized_ && page3_image_ != nullptr) {
-      lv_image_set_src(page3_image_, nullptr);
-    }
-    lv_image_cache_drop(&camera_image_dscs_[0]);
-    lv_image_cache_drop(&camera_image_dscs_[1]);
-    camera_blobs_[0].reset();
-    camera_blobs_[1].reset();
-    camera_slot_initialized_ = false;
-    active_camera_slot_ = 0;
-    last_camera_width_ = 0;
-    last_camera_height_ = 0;
-    std::memset(&camera_image_dscs_[0], 0, sizeof(camera_image_dscs_[0]));
-    std::memset(&camera_image_dscs_[1], 0, sizeof(camera_image_dscs_[1]));
-    has_camera_image = false;
-  }
-  camera_image_visible_ = has_camera_image;
-
-  if (camera_text_image_mode_ != has_camera_image) {
-    if (has_camera_image) {
-      // Status note moves above the image; layer/subnote sits below.
-      lv_obj_align(page3_note_, LV_ALIGN_CENTER, 0, kPage3StatusAboveImageY);
-      lv_obj_align(page3_subnote_, LV_ALIGN_CENTER, 0, kPage3NoteWithImageY);
-    } else {
-      lv_obj_align(page3_note_, LV_ALIGN_CENTER, 0, 0);
-      lv_obj_align(page3_subnote_, LV_ALIGN_CENTER, 0, 28);
-    }
-    camera_text_image_mode_ = has_camera_image;
-  }
+  set_camera_frame_locked(snapshot.camera_blob);
   set_hidden(page3_note_, camera_note.empty());
   if (!camera_note.empty()) {
     set_label_text_if_changed(page3_note_, camera_note);
@@ -2229,7 +2063,7 @@ void Ui::apply_snapshot_locked(const PrinterSnapshot& snapshot, bool force_ring_
     // Use the same large font as the main-page layer label when showing
     // "Layer: X / Y", fall back to the regular small font otherwise.
     const bool subnote_is_layer =
-        has_camera_image && (snapshot.total_layers > 0 || snapshot.current_layer > 0);
+        snapshot.camera_blob && (snapshot.total_layers > 0 || snapshot.current_layer > 0);
     const lv_font_t* desired_font = subnote_is_layer ? &dosis_32 : &montserrat_20;
     if (lv_obj_get_style_text_font(page3_subnote_, LV_PART_MAIN) != desired_font)
       lv_obj_set_style_text_font(page3_subnote_, desired_font, 0);
@@ -2272,11 +2106,9 @@ void Ui::pulse_anim_exec_cb(void* var, int32_t scale) {
   auto* ui = static_cast<Ui*>(var);
   if (ui == nullptr || ui->status_arc_ == nullptr) return;
   const uint32_t hex = scale_color(ui->pulse_base_hex_, static_cast<uint16_t>(scale));
-  if (ui->pulse_both_parts_) {
-    if (ui->last_ring_main_hex_ != hex) {
-      lv_obj_set_style_arc_color(ui->status_arc_, lv_color_hex(hex), LV_PART_MAIN);
-      ui->last_ring_main_hex_ = hex;
-    }
+  if (ui->last_ring_main_hex_ != hex) {
+    lv_obj_set_style_arc_color(ui->status_arc_, lv_color_hex(hex), LV_PART_MAIN);
+    ui->last_ring_main_hex_ = hex;
   }
   if (ui->last_ring_indicator_hex_ != hex) {
     lv_obj_set_style_arc_color(ui->status_arc_, lv_color_hex(hex), LV_PART_INDICATOR);
@@ -2804,9 +2636,10 @@ esp_err_t Ui::build_dashboard() {
   enable_touch_bubble(pager_);
   lv_obj_set_flex_flow(pager_, LV_FLEX_FLOW_ROW);
   lv_obj_set_scroll_dir(pager_, LV_DIR_HOR);
-  // LV_SCROLL_SNAP_NONE: we handle page snapping ourselves in handle_pager_event.
-  // LV_SCROLL_SNAP_CENTER would make LVGL launch its own snap animation that conflicts
-  // with our set_active_page() call, causing double-animation jitter and page-skip bugs.
+  // Only the horizontal pager hands off directly to a page animation on
+  // release. Nested vertical lists keep LVGL's normal momentum.
+  lv_obj_clear_flag(pager_, LV_OBJ_FLAG_SCROLL_MOMENTUM);
+  lv_obj_clear_flag(pager_, LV_OBJ_FLAG_SCROLL_ELASTIC);
   lv_obj_set_scroll_snap_x(pager_, LV_SCROLL_SNAP_NONE);
   lv_obj_set_scrollbar_mode(pager_, LV_SCROLLBAR_MODE_OFF);
   lv_obj_add_event_cb(pager_, &Ui::pager_event_cb, LV_EVENT_ALL, this);
@@ -2864,11 +2697,9 @@ esp_err_t Ui::build_dashboard() {
   lv_obj_add_flag(page0_empty_note_, LV_OBJ_FLAG_HIDDEN);
 
   // --- AMS pages (one per AMS unit, indices kPageIdxAmsFirst..kPageIdxAmsLast) ---
-  // Build all kMaxAmsUnits AMS pages up front; each page is hidden until the
-  // backend reports a corresponding unit. The first AMS page additionally hosts
-  // the external-spool widgets (which dynamically shrink that page's pills).
+  // LVGL recursively moves even hidden descendants at each scroll step.
+  // Until a unit first appears, keep only its empty flex slot in the pager.
   for (int u = 0; u < kMaxAmsUnits; ++u) {
-    build_ams_page(u);
     lv_obj_add_flag(ams_pages_[u], LV_OBJ_FLAG_HIDDEN);
     ams_unit_present_[u] = false;
   }
@@ -2943,6 +2774,7 @@ esp_err_t Ui::build_dashboard() {
   lv_obj_clear_flag(logo_badge_, LV_OBJ_FLAG_CLICKABLE);
   lv_obj_clear_flag(logo_badge_, LV_OBJ_FLAG_SCROLLABLE);
   enable_touch_bubble(logo_badge_);
+  lv_obj_add_event_cb(logo_badge_, &Ui::logo_event_cb, LV_EVENT_PRESSED, this);
   lv_obj_add_event_cb(logo_badge_, &Ui::logo_event_cb, LV_EVENT_CLICKED, this);
 
   logo_image_ = lv_image_create(logo_badge_);
@@ -3194,6 +3026,7 @@ esp_err_t Ui::build_dashboard() {
   page2_pause_button_ = lv_obj_create(page2_);
   style_print_button(page2_pause_button_, lv_color_hex(0x1F6F4A));
   lv_obj_align(page2_pause_button_, LV_ALIGN_CENTER, -64, 110);
+  lv_obj_add_event_cb(page2_pause_button_, &Ui::pause_button_event_cb, LV_EVENT_PRESSED, this);
   lv_obj_add_event_cb(page2_pause_button_, &Ui::pause_button_event_cb, LV_EVENT_CLICKED, this);
   page2_pause_button_label_ = lv_label_create(page2_pause_button_);
   lv_obj_center(page2_pause_button_label_);
@@ -3206,6 +3039,7 @@ esp_err_t Ui::build_dashboard() {
   lv_obj_align(page2_stop_button_, LV_ALIGN_CENTER, 64, 110);
   // Stop requires a long press (~1.5 s default) to commit — guards against
   // accidental cancellation. A short tap is intentionally a no-op.
+  lv_obj_add_event_cb(page2_stop_button_, &Ui::stop_button_event_cb, LV_EVENT_PRESSED, this);
   lv_obj_add_event_cb(page2_stop_button_, &Ui::stop_button_event_cb, LV_EVENT_LONG_PRESSED, this);
   page2_stop_button_label_ = lv_label_create(page2_stop_button_);
   lv_obj_center(page2_stop_button_label_);
@@ -3215,7 +3049,7 @@ esp_err_t Ui::build_dashboard() {
 #endif  // CONFIG_PRINTSPHERE_EXPERIMENTAL_PRINT_CONTROL
 
   page3_image_ = lv_image_create(page3_);
-  lv_obj_set_size(page3_image_, board::kDisplayWidth, kPage3CameraHeight);
+  lv_obj_set_size(page3_image_, board::kDisplayWidth, CameraFrame::kHeight);
   lv_image_set_inner_align(page3_image_, LV_IMAGE_ALIGN_CENTER);
   lv_obj_align(page3_image_, LV_ALIGN_CENTER, 0, kPage3CameraYOffset);
   lv_obj_add_flag(page3_image_, LV_OBJ_FLAG_HIDDEN);
@@ -3247,6 +3081,18 @@ esp_err_t Ui::build_dashboard() {
   enable_touch_bubble(page3_subnote_);
 
   lv_obj_add_event_cb(screen_, &Ui::screen_event_cb, LV_EVENT_ALL, this);
+  for (auto* input = lv_indev_get_next(nullptr); input; input = lv_indev_get_next(input)) {
+    if (lv_indev_get_display(input) != display_ || lv_indev_get_type(input) != LV_INDEV_TYPE_POINTER)
+      continue;
+    // Catch a running animation on first contact, including on widgets that
+    // don't bubble PRESSED. Waiting for the drag threshold lets it slip away.
+    lv_indev_add_event_cb(input, [](lv_event_t* e) {
+      auto* ui = static_cast<Ui*>(lv_event_get_user_data(e));
+      if (ui->scrolling_) lv_obj_stop_scroll_anim(ui->pager_);
+      ui->last_scroll_frame_us_ = 0;
+      ui->pager_motion_.press(lv_obj_get_scroll_x(ui->pager_), lv_tick_get());
+    }, LV_EVENT_PRESSED, this);
+  }
   lv_obj_update_layout(pager_);
   lv_obj_scroll_to_view(page1_, LV_ANIM_OFF);
 
@@ -3256,7 +3102,6 @@ esp_err_t Ui::build_dashboard() {
   detail_visible_ = true;
   show_logo_ = false;
   preview_text_image_mode_ = false;
-  camera_text_image_mode_ = false;
   apply_page_visibility();
   update_portal_access_visuals_locked();
 
@@ -3268,72 +3113,20 @@ esp_err_t Ui::build_dashboard() {
 }
 
 void Ui::apply_page_visibility() {
-  LvglLockGuard::note_phase("page_visibility");
-  // Page content labels are children of their respective page objects which live
-  // inside the horizontally-scrolling pager.  LVGL clips children that are
-  // outside the visible viewport, so we do NOT need to hide page-1/2/3 content
-  // during a scroll gesture.  Keeping them visible produces a smooth gallery-
-  // like swipe transition where the departing and arriving pages render side by
-  // side while the user's finger drags.
-  const bool on_page1 = !scrolling_ ? (active_page_ == kPageIdxMain) : true;
-  const bool on_page2 = !scrolling_ ? (active_page_ == kPageIdxPreview) : true;
-  const bool on_page3 = !scrolling_ ? (active_page_ == kPageIdxCamera) : true;
-  const bool settled_page1 = !scrolling_ && active_page_ == kPageIdxMain;
-  // These labels live on lv_layer_top(), so the pager cannot clip them.  The
-  // camera header uses the same position: on battery power (including while
-  // charging) show the battery indicator there; on USB-only power show the
-  // camera page's print status instead.
-  const bool show_battery_overlay =
-      (last_snapshot_.battery_present || last_snapshot_.charging) &&
-      (settled_page1 || (!scrolling_ && active_page_ == kPageIdxCamera));
-  const bool portal_hint_has_priority = portal_pin_active_ || portal_session_active_;
-  const bool show_portal_hint =
-      settled_page1 && !portal_hint_text_.empty() &&
-      (portal_hint_has_priority || !detail_visible_);
-
-  for (int u = 0; u < kMaxAmsUnits; ++u) {
-    if (ams_pages_[u] != nullptr) {
-      set_hidden(ams_pages_[u], !ams_unit_present_[u]);
-    }
-  }
-  set_hidden(page2_, !preview_page_available_);
-  set_hidden(page3_, !camera_page_available_);
-  set_hidden(status_label_, !on_page1);
-  set_hidden(detail_label_, !on_page1 || !detail_visible_ || show_portal_hint);
-  set_hidden(layer_row_, !on_page1);
+  // Page-local children are already clipped by their parents. Keep them laid
+  // out between gestures. Only detached overlays depend on the settled page.
+  const bool show_battery_overlay = !scrolling_ &&
+      (active_page_ == kPageIdxMain || active_page_ == kPageIdxCamera) &&
+      (displayed().battery_present || displayed().charging);
   set_hidden(battery_icon_label_, !show_battery_overlay);
   set_hidden(battery_pct_label_, !show_battery_overlay);
-  set_hidden(nozzle_prefix_label_, !on_page1);
-  set_hidden(nozzle_value_label_, !on_page1);
-  set_hidden(nozzle_aux_label_, !on_page1 || !nozzle_aux_visible_);
-  set_hidden(bed_prefix_label_, !on_page1);
-  set_hidden(bed_value_label_, !on_page1);
-  set_hidden(bed_aux_label_, !on_page1 || !bed_aux_visible_);
-  set_hidden(remaining_row_, !on_page1);
-  set_hidden(badge_slot_, !on_page1);
-  set_hidden(portal_hint_label_, !show_portal_hint);
-  set_hidden(page2_image_, !on_page2 || !preview_image_visible_);
-  set_hidden(page3_image_, !on_page3 || !camera_image_visible_);
-
-  // Overlay + page0 opacity are driven by apply_page0_parallax.
-  // When not scrolling, snap to final state.
-  if (!scrolling_) {
-    apply_page0_parallax();
-  }
-
-  apply_logo_visibility();
-  update_portal_access_visuals_locked();
-}
-
-void Ui::apply_logo_visibility() {
-  // badge_slot_ is a child of page1_ so it clips naturally during scroll.
-  const bool show_badge_slot = scrolling_ || active_page_ == kPageIdxMain;
-  if (!show_badge_slot) {
-    set_hidden(logo_badge_, true);
-    return;
-  }
-
+  set_hidden(nozzle_aux_label_, !nozzle_aux_visible_);
+  set_hidden(bed_aux_label_, !bed_aux_visible_);
+  set_hidden(page2_image_, !preview_image_visible_);
+  set_hidden(page3_image_, !camera_slots_[active_camera_slot_].frame);
   set_hidden(logo_badge_, !show_logo_);
+  update_pager_overlay();
+  update_portal_access_visuals_locked();
 }
 
 void Ui::update_page_availability_locked(const PrinterSnapshot& snapshot) {
@@ -3343,6 +3136,7 @@ void Ui::update_page_availability_locked(const PrinterSnapshot& snapshot) {
   bool ams_changed = false;
   for (int u = 0; u < kMaxAmsUnits; ++u) {
     const bool present = u < ams_count && snapshot.ams->units[u].present;
+    if (present && !ams_unit_label_[u]) build_ams_page(u);
     if (ams_unit_present_[u] != present) {
       ams_unit_present_[u] = present;
       ams_changed = true;
@@ -3372,23 +3166,6 @@ void Ui::update_page_availability_locked(const PrinterSnapshot& snapshot) {
     preview_image_visible_ = false;
   }
 
-  if (!camera_page_available_) {
-    if (camera_slot_initialized_ && page3_image_ != nullptr) {
-      lv_image_set_src(page3_image_, nullptr);
-    }
-    lv_image_cache_drop(&camera_image_dscs_[0]);
-    lv_image_cache_drop(&camera_image_dscs_[1]);
-    camera_blobs_[0].reset();
-    camera_blobs_[1].reset();
-    camera_slot_initialized_ = false;
-    active_camera_slot_ = 0;
-    last_camera_width_ = 0;
-    last_camera_height_ = 0;
-    std::memset(&camera_image_dscs_[0], 0, sizeof(camera_image_dscs_[0]));
-    std::memset(&camera_image_dscs_[1], 0, sizeof(camera_image_dscs_[1]));
-    camera_image_visible_ = false;
-  }
-
   active_page_ = clamp_enabled_page(active_page_);
   lv_obj_update_layout(pager_);
   if (lv_obj_t* target_page = page_object(active_page_); target_page != nullptr) {
@@ -3396,7 +3173,7 @@ void Ui::update_page_availability_locked(const PrinterSnapshot& snapshot) {
   }
   scrolling_ = false;
   publish_page_state_snapshot();
-  apply_page0_parallax();
+  update_pager_overlay();
   // Ring timer resume is handled by apply_ring_visual_locked via apply_snapshot.
 }
 
@@ -3465,14 +3242,7 @@ int Ui::clamp_enabled_page(int page) const {
 
 int Ui::nearest_enabled_page_for_scroll() const {
   lv_obj_update_layout(pager_);
-  int scroll_x = lv_obj_get_scroll_x(pager_);
-  if (scroll_x < 0) {
-    scroll_x = -scroll_x;
-  }
-
-  // With LV_SCROLL_SNAP_NONE + scroll_throw=90, the throw decays in ~3 ticks so
-  // scroll_x already reflects the post-throw resting position when SCROLL_END fires.
-  // Simply pick whichever page center is closest to the viewport center.
+  const int scroll_x = std::max<int>(0, lv_obj_get_scroll_x(pager_));
   const int viewport_center = scroll_x + (board::kDisplayWidth / 2);
   int best_page = clamp_enabled_page(active_page_);
   int best_distance = INT32_MAX;
@@ -3519,7 +3289,6 @@ void Ui::set_active_page(int page) {
   }
   scrolling_ = false;
   publish_page_state_snapshot();
-  apply_page0_parallax();
   // Ring timer resume is handled by apply_ring_visual_locked below.
   apply_page_visibility();
   render_refresh_pending_ = true;
@@ -3548,7 +3317,6 @@ void Ui::set_pager_scroll_locked(bool locked) {
   }
   scrolling_ = false;
   publish_page_state_snapshot();
-  apply_page0_parallax();
   apply_page_visibility();
   render_refresh_pending_ = true;
 }
@@ -3558,89 +3326,83 @@ void Ui::publish_page_state_snapshot() {
   page_scrolling_snapshot_.store(scrolling_, std::memory_order_relaxed);
 }
 
+void Ui::settle_pager(int page) {
+  const int destination = clamp_enabled_page(page);
+  lv_obj_t* target = page_object(destination);
+  if (!target) return;
+  const int x = lv_obj_get_x(target);
+  if (std::abs(lv_obj_get_scroll_x(pager_) - x) <= 1) {
+    set_active_page(destination);
+    return;
+  }
+  lv_obj_scroll_to_x(pager_, x, LV_ANIM_ON);
+}
+
 void Ui::handle_pager_event(lv_event_t* event) {
-  // Vertical card lists and labels bubble their events through the pager.
-  // Only the pager's own scroll may begin/end a horizontal page transition.
-  if (lv_event_get_target(event) != pager_) return;
+  // Vertical lists and labels bubble through the horizontal pager.
+  if (lv_event_get_target(event) != pager_ || pager_scroll_locked_) return;
   const lv_event_code_t code = lv_event_get_code(event);
-
-  if (pager_scroll_locked_) {
-    return;
-  }
-
   if (code == LV_EVENT_SCROLL) {
-    apply_page0_parallax();
+    scroll_frame_pending_ = true;
+    if (dragging_pager_) pager_motion_.move(lv_obj_get_scroll_x(pager_), lv_tick_get());
+    update_pager_overlay();
+    // A changed touch position can arrive just before the refresh deadline.
+    // Present it in this timer pass without a recursive lv_refr_now().
+    if (auto* refresh = lv_display_get_refr_timer(display_)) lv_timer_ready(refresh);
     return;
   }
+  if (code != LV_EVENT_SCROLL_BEGIN && code != LV_EVENT_SCROLL_END) return;
 
-  if (code != LV_EVENT_SCROLL_BEGIN && code != LV_EVENT_SCROLL_END) {
-    return;
-  }
-
+  auto* input = lv_indev_active();
+  const bool pressed = input && lv_indev_get_state(input) == LV_INDEV_STATE_PRESSED;
   if (code == LV_EVENT_SCROLL_BEGIN) {
+    if (auto* animation = lv_event_get_scroll_anim(event)) {
+      if (scrolling_) {
+        // LVGL expresses scroll animation coordinates as a content offset.
+        const auto snap = pager_motion_.snap(animation->start_value - animation->end_value,
+                                              board::kDisplayWidth, lv_tick_get());
+        lv_anim_set_duration(animation, snap.duration_ms);
+        lv_anim_set_path_cb(animation, lv_anim_path_custom_bezier3);
+        lv_anim_set_bezier3_param(animation, 341, snap.initial_control_y, 683, 1024);
+        animation->act_time = snap.elapsed_ms;
+      }
+    } else if (pressed && lv_indev_get_scroll_obj(input) == pager_) {
+      dragging_pager_ = true;
+      scroll_origin_page_ = nearest_enabled_page_for_scroll();
+    }
+    // A glide and a re-grab both continue the original transition.
+    if (scrolling_) return;
+    last_scroll_frame_us_ = 0;
     scrolling_ = true;
+    publish_page_state_snapshot();
     stop_ring_animations_locked();
     if (lv_label_get_long_mode(detail_label_) == LV_LABEL_LONG_SCROLL_CIRCULAR)
       lv_label_set_long_mode(detail_label_, LV_LABEL_LONG_WRAP);
-    // Capture the gesture's origin page for the release-threshold decision
-    // below. Only finger-initiated scrolls count; the snap animation's own
-    // SCROLL_BEGIN (no pressed indev) must not overwrite it.
-    if (lv_indev_t* begin_indev = lv_indev_active();
-        begin_indev != nullptr && lv_indev_get_state(begin_indev) == LV_INDEV_STATE_PRESSED) {
-      scroll_origin_page_ = nearest_enabled_page_for_scroll();
-    }
-    publish_page_state_snapshot();
-
     apply_page_visibility();
     return;
   }
 
-  int scroll_x = lv_obj_get_scroll_x(pager_);
-  if (scroll_x < 0) {
-    scroll_x = -scroll_x;
-  }
-
-  // If the user grabbed the pager while a snap animation was in flight, LVGL
-  // deletes the animation and fires SCROLL_END mid-press. Don't fight the
-  // finger: their own gesture will deliver a fresh SCROLL_END on release.
-  if (lv_indev_t* active_indev = lv_indev_active();
-      active_indev != nullptr && lv_indev_get_state(active_indev) == LV_INDEV_STATE_PRESSED) {
+  if (pressed) return;  // stop_scroll_anim during a grab
+  const bool released = dragging_pager_ && lv_event_get_param(event) != nullptr;
+  dragging_pager_ = false;
+  if (released) {
+    const int x = lv_obj_get_scroll_x(pager_);
+    lv_point_t end{};
+    lv_obj_get_scroll_end(pager_, &end);
+    if (end.x != x) return;  // LVGL already started correcting an edge overrun.
+    const int origin_x = lv_obj_get_x(page_object(scroll_origin_page_));
+    const int direction = pager_motion_.direction(x, origin_x, board::kDisplayWidth, lv_tick_get());
+    settle_pager(direction ? next_enabled_page(scroll_origin_page_, direction) : scroll_origin_page_);
     return;
   }
-
-  // Smartphone-style snap: instead of hard-jumping to the nearest page
-  // (LV_ANIM_OFF), glide there with LVGL's built-in ease-out scroll animation
-  // (200-400 ms depending on distance). While the animation runs we keep
-  // scrolling_ == true so both pages stay visible; the animation fires a final
-  // SCROLL_END when it lands, which re-enters this handler with a zero delta
-  // and finalizes the page switch via set_active_page().
-  //
-  // Page-advance threshold: the nearest-page rule alone would snap BACK unless
-  // more than half the screen was dragged. Smartphone pagers advance once the
-  // drag passes ~20% of the width, so if the nearest page is still the gesture's
-  // origin page but the drag went past the threshold, advance one page in the
-  // drag direction instead.
-  int snap_page = nearest_enabled_page_for_scroll();
-  if (lv_obj_t* origin_obj = page_object(scroll_origin_page_);
-      origin_obj != nullptr && snap_page == scroll_origin_page_) {
-    const int delta = scroll_x - lv_obj_get_x(origin_obj);
-    constexpr int kAdvanceThresholdPx = board::kDisplayWidth / 5;
-    if (std::abs(delta) >= kAdvanceThresholdPx) {
-      snap_page = next_enabled_page(scroll_origin_page_, delta > 0 ? 1 : -1);
-    }
-  }
-  if (lv_obj_t* snap_target = page_object(snap_page); snap_target != nullptr) {
-    const int target_x = lv_obj_get_x(snap_target);
-    if (std::abs(scroll_x - target_x) > 1) {
-      lv_obj_scroll_to_x(pager_, target_x, LV_ANIM_ON);
-      return;
-    }
-  }
-  set_active_page(snap_page);
+  // Programmatic moves and completed animations never trigger a second snap.
+  set_active_page(nearest_enabled_page_for_scroll());
 }
 
 void Ui::handle_screen_event(lv_event_t* event) {
   const lv_event_code_t code = lv_event_get_code(event);
+  if (code == LV_EVENT_CLICKED && !scrolling_ && !swipe_switched_ &&
+      screen_power_mode_ != ScreenPowerMode::kOff) click_ = true;
   if (code != LV_EVENT_PRESSED && code != LV_EVENT_PRESSING && code != LV_EVENT_RELEASED &&
       code != LV_EVENT_PRESS_LOST && code != LV_EVENT_LONG_PRESSED) {
     return;
@@ -3754,7 +3516,8 @@ void Ui::handle_screen_event(lv_event_t* event) {
     // Horizontal page swiping is handled by the LVGL pager (flex-row +
     // LV_SCROLL_SNAP_NONE → handle_pager_event snaps to nearest page on SCROLL_END).
     // Only handle taps here (camera refresh on page 3).
-    if (active_page_ == kPageIdxCamera && camera_page_available_ && abs_dx < 12 && abs_dy < 12) {
+    if (!scrolling_ && active_page_ == kPageIdxCamera && camera_page_available_ &&
+        abs_dx < 12 && abs_dy < 12) {
       std::lock_guard<std::mutex> lock(camera_refresh_mutex_);
       camera_refresh_requested_ = true;
     }
@@ -3767,12 +3530,8 @@ void Ui::update_portal_access_visuals_locked() {
   const bool show_hint = portal_hint_label_ != nullptr && show_page1 && !portal_hint_text_.empty() &&
                          (portal_hint_has_priority || !detail_visible_);
   set_hidden(portal_hint_label_, !show_hint);
-  if (show_hint) {
-    set_label_text_if_changed(portal_hint_label_, portal_hint_text_);
-    set_hidden(detail_label_, true);
-  } else if (detail_label_ != nullptr && show_page1 && detail_visible_) {
-    set_hidden(detail_label_, false);
-  }
+  if (show_hint) set_label_text_if_changed(portal_hint_label_, portal_hint_text_);
+  set_hidden(detail_label_, !detail_visible_ || show_hint);
 
   const bool show_overlay = portal_overlay_card_ != nullptr && portal_pin_active_;
   set_hidden(portal_overlay_card_, !show_overlay);
@@ -3790,12 +3549,13 @@ void Ui::handle_logo_event(lv_event_t* event) {
     return;
   }
 
-  if (scrolling_ || !show_logo_ || !last_snapshot_.chamber_light_supported) {
+  if (scrolling_ || !show_logo_ || !displayed().chamber_light_supported) {
     return;
   }
 
   note_activity(false);
-  chamber_light_toggle_requested_.store(true);
+  submit_command(PrintCommand::kNone, !displayed().chamber_light_state_known ||
+                                      !displayed().chamber_light_on);
 }
 
 void Ui::handle_pause_button_event(lv_event_t* event) {
@@ -3805,10 +3565,9 @@ void Ui::handle_pause_button_event(lv_event_t* event) {
   if (scrolling_) {
     return;
   }
-  // Translate the tap based on the current lifecycle: Printing -> pause,
-  // Paused -> resume. Preparing/Idle/Finished/Error don't expose the button.
+  // Preparing and printing can pause. Only a paused job can resume.
   PrintCommand command = PrintCommand::kNone;
-  switch (last_snapshot_.lifecycle) {
+  switch (displayed().lifecycle) {
     case PrintLifecycleState::kPrinting:
     case PrintLifecycleState::kPreparing:
       command = PrintCommand::kPause;
@@ -3820,7 +3579,7 @@ void Ui::handle_pause_button_event(lv_event_t* event) {
       return;
   }
   note_activity(false);
-  print_command_request_.store(static_cast<uint8_t>(command));
+  submit_command(command);
 }
 
 void Ui::handle_stop_button_event(lv_event_t* event) {
@@ -3831,7 +3590,7 @@ void Ui::handle_stop_button_event(lv_event_t* event) {
     return;
   }
   // Stop is only meaningful while a job exists (printing / paused / preparing).
-  switch (last_snapshot_.lifecycle) {
+  switch (displayed().lifecycle) {
     case PrintLifecycleState::kPrinting:
     case PrintLifecycleState::kPaused:
     case PrintLifecycleState::kPreparing:
@@ -3840,7 +3599,7 @@ void Ui::handle_stop_button_event(lv_event_t* event) {
       return;
   }
   note_activity(false);
-  print_command_request_.store(static_cast<uint8_t>(PrintCommand::kStop));
+  submit_command(PrintCommand::kStop);
 }
 
 void Ui::update_print_buttons_locked(const PrinterSnapshot& snapshot) {
@@ -3999,6 +3758,10 @@ void Ui::screen_event_cb(lv_event_t* event) {
 void Ui::logo_event_cb(lv_event_t* event) {
   auto* ui = static_cast<Ui*>(lv_event_get_user_data(event));
   if (ui != nullptr) {
+    if (lv_event_get_code(event) == LV_EVENT_PRESSED) {
+      ui->pressed_ = PrinterCommand::capture(ui->displayed());
+      return;
+    }
     ui->handle_logo_event(event);
   }
 }
@@ -4006,6 +3769,10 @@ void Ui::logo_event_cb(lv_event_t* event) {
 void Ui::pause_button_event_cb(lv_event_t* event) {
   auto* ui = static_cast<Ui*>(lv_event_get_user_data(event));
   if (ui != nullptr) {
+    if (lv_event_get_code(event) == LV_EVENT_PRESSED) {
+      ui->pressed_ = PrinterCommand::capture(ui->displayed());
+      return;
+    }
     ui->handle_pause_button_event(event);
   }
 }
@@ -4013,6 +3780,10 @@ void Ui::pause_button_event_cb(lv_event_t* event) {
 void Ui::stop_button_event_cb(lv_event_t* event) {
   auto* ui = static_cast<Ui*>(lv_event_get_user_data(event));
   if (ui != nullptr) {
+    if (lv_event_get_code(event) == LV_EVENT_PRESSED) {
+      ui->pressed_ = PrinterCommand::capture(ui->displayed());
+      return;
+    }
     ui->handle_stop_button_event(event);
   }
 }

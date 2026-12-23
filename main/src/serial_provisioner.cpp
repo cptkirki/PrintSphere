@@ -19,11 +19,8 @@ namespace printsphere {
 namespace {
 
 constexpr char kTag[] = "printsphere.improv";
-constexpr char kHeader[] = "IMPROV";
-constexpr uint8_t kProtocolVersion = 1;
 constexpr uint8_t kTypeCurrentState = 0x01;
 constexpr uint8_t kTypeErrorState = 0x02;
-constexpr uint8_t kTypeRpc = 0x03;
 constexpr uint8_t kTypeRpcResult = 0x04;
 constexpr uint8_t kStateReady = 0x02;
 constexpr uint8_t kStateProvisioning = 0x03;
@@ -47,14 +44,6 @@ const char* hardware_variant() {
 #else
   return "ESP32-S3";
 #endif
-}
-
-uint8_t checksum(const uint8_t* data, size_t length) {
-  uint8_t result = 0;
-  for (size_t index = 0; index < length; ++index) {
-    result = static_cast<uint8_t>(result + data[index]);
-  }
-  return result;
 }
 
 bool elapsed(TickType_t started_at, TickType_t duration) {
@@ -94,7 +83,7 @@ esp_err_t SerialProvisioner::start() {
   }
 
   const BaseType_t created =
-      xTaskCreate(task_entry, "printsphere_improv", kTaskStackBytes / sizeof(StackType_t), this, 4, nullptr);
+      xTaskCreate(task_entry, "printsphere_improv", kTaskStackBytes, this, 4, nullptr);
   if (created != pdPASS) {
     return ESP_ERR_NO_MEM;
   }
@@ -109,13 +98,15 @@ void SerialProvisioner::task_entry(void* context) {
 
 void SerialProvisioner::task() {
   while (true) {
-    uint8_t byte = 0;
-    if (uart_available_ && uart_read_bytes(UART_NUM_0, &byte, 1, pdMS_TO_TICKS(10)) == 1) {
-      process_byte(uart_parser_, Transport::kUart, byte);
+    uint8_t bytes[64];
+    if (uart_available_) {
+      const int count = uart_read_bytes(UART_NUM_0, bytes, sizeof(bytes), 0);
+      for (int i = 0; i < count; ++i) process_byte(uart_parser_, Transport::kUart, bytes[i]);
     }
 #if SOC_USB_SERIAL_JTAG_SUPPORTED && CONFIG_USJ_ENABLE_USB_SERIAL_JTAG
-    if (usb_available_ && usb_serial_jtag_read_bytes(&byte, 1, 0) == 1) {
-      process_byte(usb_parser_, Transport::kUsbSerialJtag, byte);
+    if (usb_available_) {
+      const int count = usb_serial_jtag_read_bytes(bytes, sizeof(bytes), 0);
+      for (int i = 0; i < count; ++i) process_byte(usb_parser_, Transport::kUsbSerialJtag, bytes[i]);
     }
 #endif
 
@@ -126,55 +117,17 @@ void SerialProvisioner::task() {
         on_wifi_connection_timeout();
       }
     }
-    vTaskDelay(pdMS_TO_TICKS(5));
+    vTaskDelay(std::max<TickType_t>(1, pdMS_TO_TICKS(10)));
   }
 }
 
 void SerialProvisioner::process_byte(Parser& parser, Transport transport, uint8_t byte) {
-  if (parser.length == 0 && byte != static_cast<uint8_t>(kHeader[0])) {
-    return;
-  }
-  if (parser.length < sizeof(kHeader) - 1 && byte != static_cast<uint8_t>(kHeader[parser.length])) {
-    parser.length = byte == static_cast<uint8_t>(kHeader[0]) ? 1 : 0;
-    return;
-  }
-  if (parser.length >= parser.bytes.size()) {
-    parser.length = 0;
-    return;
-  }
-
-  parser.bytes[parser.length++] = byte;
-  if (parser.length == sizeof(kHeader)) {
-    return;
-  }
-  if (parser.length == sizeof(kHeader) + 1 && byte != kProtocolVersion) {
-    parser.length = 0;
-    return;
-  }
-  if (parser.length < 9) {
-    return;
-  }
-
-  const size_t packet_length = 10U + parser.bytes[8];
-  if (packet_length > parser.bytes.size()) {
-    parser.length = 0;
-    return;
-  }
-  if (parser.length == packet_length) {
-    process_packet(transport, parser.bytes.data(), packet_length);
-    parser.length = 0;
-  }
-}
-
-void SerialProvisioner::process_packet(Transport transport, const uint8_t* packet, size_t packet_length) {
-  if (packet_length < 10 || checksum(packet, packet_length - 1) != packet[packet_length - 1]) {
+  const auto status = parser.push(byte);
+  if (status == Parser::Result::kInvalidChecksum) {
     send_error(transport, kErrorInvalidRpc);
-    return;
+  } else if (status == Parser::Result::kRpcReady) {
+    process_rpc(transport, parser.payload(), parser.size());
   }
-  if (packet[7] != kTypeRpc) {
-    return;
-  }
-  process_rpc(transport, packet + 9, packet[8]);
 }
 
 void SerialProvisioner::process_rpc(Transport transport, const uint8_t* data, size_t data_length) {
@@ -285,19 +238,10 @@ void SerialProvisioner::send_rpc_result(Transport transport, uint8_t command,
 
 void SerialProvisioner::send_packet(Transport transport, uint8_t type, const uint8_t* data,
                                     size_t data_length) {
-  if (data_length > 255) {
-    return;
-  }
-  std::array<uint8_t, 265> packet{};
-  std::memcpy(packet.data(), kHeader, sizeof(kHeader) - 1);
-  packet[6] = kProtocolVersion;
-  packet[7] = type;
-  packet[8] = static_cast<uint8_t>(data_length);
-  if (data_length > 0) {
-    std::memcpy(packet.data() + 9, data, data_length);
-  }
-  const size_t packet_length = 10 + data_length;
-  packet[packet_length - 1] = checksum(packet.data(), packet_length - 1);
+  std::array<uint8_t, improv::kMaxFrame + 1> packet{};
+  size_t packet_length = improv::encode(packet.data(), type, data, data_length);
+  if (!packet_length) return;
+  packet[packet_length++] = '\n';
 
   if (transport == Transport::kUart) {
     uart_write_bytes(UART_NUM_0, packet.data(), packet_length);
