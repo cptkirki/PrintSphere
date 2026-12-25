@@ -25,4 +25,18 @@ menu "PrintSphere"
             (Bambu has issued cease-and-desist notices over related projects).
             Use at your own risk.
 
+    choice PRINTSPHERE_LANG
+        prompt "UI language"
+        default PRINTSPHERE_LANG_EN
+        help
+            Language of the text shown on the display. Translation is applied
+            only when text is written to a label; firmware logic and logs stay
+            in English. Strings without a translation fall back to English.
+
+        config PRINTSPHERE_LANG_EN
+            bool "English"
+        config PRINTSPHERE_LANG_PT_BR
+            bool "Portuguese (Brazil)"
+    endchoice
+
 endmenu

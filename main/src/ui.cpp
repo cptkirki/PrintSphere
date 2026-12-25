@@ -19,6 +19,7 @@
 #include "driver/gpio.h"
 #include "png.h"
 #include "printsphere/board_config.hpp"
+#include "printsphere/i18n.hpp"
 
 namespace {
 std::atomic<unsigned> display_output_phase{0};
@@ -441,6 +442,8 @@ void set_label_text_if_changed(lv_obj_t* label, const char* text) {
   if (label == nullptr || text == nullptr) {
     return;
   }
+  // Display-time translation: exact-match lookup, unknown text passes through.
+  text = printsphere::tr(text);
 
   const char* current = lv_label_get_text(label);
   if (current != nullptr && std::strcmp(current, text) == 0) {
@@ -460,7 +463,7 @@ std::string optional_temperature_text(const char* label, float temperature_c, bo
   }
 
   char buffer[40] = {};
-  std::snprintf(buffer, sizeof(buffer), "%s %.0f%s", label, temperature_c, kDegreeC);
+  std::snprintf(buffer, sizeof(buffer), "%s %.0f%s", printsphere::tr(label), temperature_c, kDegreeC);
   return buffer;
 }
 
@@ -862,7 +865,7 @@ std::string setup_access_text(const PrinterSnapshot& snapshot) {
     if (!text.empty()) {
       text += "\n";
     }
-    text += "Open " + ip;
+    text += tr("Open ") + ip;
   }
 
   return text;
@@ -870,7 +873,7 @@ std::string setup_access_text(const PrinterSnapshot& snapshot) {
 
 std::string station_portal_text(const PrinterSnapshot& snapshot) {
   if (!snapshot.wifi_ip.empty()) {
-    return "Open " + snapshot.wifi_ip;
+    return tr("Open ") + snapshot.wifi_ip;
   }
   return "Open the portal on your Wi-Fi IP";
 }
@@ -921,10 +924,10 @@ std::string detail_text(const PrinterSnapshot& snapshot) {
 std::string layer_text(const PrinterSnapshot& snapshot) {
   char buffer[32] = {};
   if (snapshot.total_layers > 0) {
-    std::snprintf(buffer, sizeof(buffer), "Layer: %u / %u", snapshot.current_layer,
+    std::snprintf(buffer, sizeof(buffer), tr("Layer: %u / %u"), snapshot.current_layer,
                   snapshot.total_layers);
   } else if (snapshot.current_layer > 0) {
-    std::snprintf(buffer, sizeof(buffer), "Layer: %u / --", snapshot.current_layer);
+    std::snprintf(buffer, sizeof(buffer), tr("Layer: %u / --"), snapshot.current_layer);
   } else {
     std::snprintf(buffer, sizeof(buffer), "Layer: -- / --");
   }
@@ -1304,26 +1307,26 @@ void Ui::compute_portal_texts_locked() {
     portal_overlay_title_text_ = "WEB CONFIG PIN";
     portal_overlay_value_text_ = portal_pin_code_;
     portal_overlay_detail_text_ =
-        "Valid for " + short_duration_text(std::max<uint32_t>(portal_pin_remaining_s_, 1U)) +
-        ". Enter it in the browser.";
+        tr("Valid for ") + short_duration_text(std::max<uint32_t>(portal_pin_remaining_s_, 1U)) +
+        tr(". Enter it in the browser.");
   } else {
     portal_overlay_title_text_.clear();
     portal_overlay_value_text_.clear();
     portal_overlay_detail_text_.clear();
     if (portal_session_active_ && portal_request_authorized_) {
       portal_hint_text_ =
-          "Web Config unlocked for " +
+          tr("Web Config unlocked for ") +
           short_duration_text(std::max<uint32_t>(portal_session_remaining_s_, 1U));
     } else if (provisioning_context) {
       portal_hint_text_.clear();
     } else if (!portal_lock_enabled_) {
       portal_hint_text_ =
-          station_portal_available ? ("Open " + displayed().wifi_ip) : "Web Config open";
+          station_portal_available ? (tr("Open ") + displayed().wifi_ip) : "Web Config open";
     } else if (portal_hint_boot_ms_ != 0 &&
                static_cast<uint64_t>(esp_timer_get_time() / 1000ULL) <
                    portal_hint_boot_ms_ + kPortalHintIntroMs) {
       portal_hint_text_ = station_portal_available
-                              ? ("Open " + displayed().wifi_ip + " | Hold for PIN")
+                              ? (tr("Open ") + displayed().wifi_ip + tr(" | Hold for PIN"))
                               : "Hold for PIN";
     } else {
       portal_hint_text_.clear();
