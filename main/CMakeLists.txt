@@ -35,6 +35,14 @@ elseif("${PRINTSPHERE_HW_COMPILE_DEFINE}" STREQUAL "PRINTSPHERE_HW_VARIANT_LCD_2
     )
 endif()
 
+# HMS / error descriptions. Localized tables keep the same file name (and row
+# order) so the embedded symbol and the parser stay unchanged.
+if(CONFIG_PRINTSPHERE_LANG_PT_BR)
+    set(PRINTSPHERE_ERROR_LOOKUP_TSV "include/error_lookup/pt_BR/error_lookup.tsv")
+else()
+    set(PRINTSPHERE_ERROR_LOOKUP_TSV "include/error_lookup/error_lookup.tsv")
+endif()
+
 idf_component_register(
     SRCS
         "app_main.cpp"
@@ -76,7 +84,7 @@ idf_component_register(
         "include/certs/bambu_p2s_250626.cert"
         "include/certs/bambu_h2c_251122.cert"
         "include/certs/bambu_x2c_260425.cert"
-        "include/error_lookup/error_lookup.tsv"
+        "${PRINTSPHERE_ERROR_LOOKUP_TSV}"
     REQUIRES
         ${PRINTSPHERE_MAIN_REQUIRES}
     PRIV_REQUIRES
