@@ -47,6 +47,7 @@ idf_component_register(
         "src/bambu_cloud_client.cpp"
         "src/config_store.cpp"
         "src/error_lookup.cpp"
+        "src/i18n.cpp"
         "include/font/dosis_20.c"
         "include/font/dosis_32.c"
         "include/font/dosis_40.c"
